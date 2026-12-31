@@ -22,11 +22,8 @@ export const activity = Domain.define({
 			when: { id: 'hasActivity', options: {} },
 		},
 	}),
-	handlers: Effect.fn('Activity.handlers')(function* ({ api, publish }) {
-		const device = yield* Device
-
-		const total = yield* Ref.make(0)
-		const writes = yield* Semaphore.make(1)
+	uses: { device: Device, total: Ref.make(0), writes: Semaphore.make(1) },
+	handlers: ({ api, publish, device, total, writes }) => {
 		const record = Effect.fn('Activity.record')(
 			function* (amount: number) {
 				const previous = yield* Ref.get(total)
@@ -46,5 +43,5 @@ export const activity = Domain.define({
 			actions: { clearActivity: () => record(0) },
 			feedbacks: { hasActivity: () => Ref.get(total).pipe(Effect.map((count) => count > 0)) },
 		}
-	}),
+	},
 })

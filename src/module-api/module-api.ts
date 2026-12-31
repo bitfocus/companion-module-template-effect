@@ -14,7 +14,7 @@ import { companionLogger } from './logger.ts'
 import { Network } from './network.ts'
 import { Color, Escape } from './utilities.ts'
 import { variableCommands } from './variables.ts'
-import { ModuleStatus, type StatusTracker } from './module-status.ts'
+import { ModuleStatus } from './module-status.ts'
 import { Json } from './json.ts'
 import { sharedUdpSocket } from './udp.ts'
 
@@ -60,15 +60,17 @@ type Command<K extends keyof Host> = Host[K] extends (...args: infer A) => void
 	? (...args: A) => Effect.Effect<void>
 	: never
 
-type Lifecycle =
+type Reserved =
 	| 'init'
 	| 'destroy'
 	| 'configUpdated'
 	| 'getConfigFields'
 	| 'handleHttpRequest'
 	| 'handleStartStopRecordActions'
+	// ModuleStatus owns this, so independent reports cannot overwrite each other.
+	| 'updateStatus'
 // A new public host command makes this adapter fail to compile until it is accounted for.
-export interface ModuleCommands extends Record<Exclude<keyof Host, Lifecycle>, unknown> {
+export interface ModuleCommands extends Record<Exclude<keyof Host, Reserved>, unknown> {
 	readonly id: Effect.Effect<string>
 	readonly label: Effect.Effect<string>
 	readonly instanceOptions: Effect.Effect<Readonly<Host['instanceOptions']>>
@@ -78,7 +80,6 @@ export interface ModuleCommands extends Record<Exclude<keyof Host, Lifecycle>, u
 	readonly color: typeof Color
 	readonly escape: typeof Escape
 	readonly log: Command<'log'>
-	readonly updateStatus: Command<'updateStatus'>
 	readonly saveConfig: ReturnType<typeof saveConfig>
 	readonly setVariableDefinitions: Command<'setVariableDefinitions'>
 	readonly setVariableValues: (values: CompanionVariableValues) => Effect.Effect<void>
@@ -105,13 +106,13 @@ export class ModuleApi extends Context.Service<ModuleApi, ModuleCommands>()('com
 	static layer(host: Host, run: Run) {
 		return Layer.effect(
 			this,
-			Effect.map(ModuleStatus.track, (status) => this.commands(host, run, status)),
+			Effect.sync(() => this.commands(host, run)),
 		).pipe(
 			Layer.provideMerge(ModuleStatus.layer((code, message) => host.updateStatus(code, message))),
 			Layer.merge(companionLogger(host)),
 		)
 	}
-	private static commands(host: Host, run: Run, status: StatusTracker): ModuleCommands {
+	private static commands(host: Host, run: Run): ModuleCommands {
 		return {
 			id: Effect.sync(() => host.id),
 			label: Effect.sync(() => host.label),
@@ -125,7 +126,6 @@ export class ModuleApi extends Context.Service<ModuleApi, ModuleCommands>()('com
 			color: Color,
 			escape: Escape,
 			log: (level, message) => log[level](message),
-			updateStatus: (code, message) => status.set(code, message ?? undefined),
 			saveConfig: saveConfig(host),
 			...variableCommands(host),
 			getVariableValue: (id) => Effect.sync(() => Option.fromUndefinedOr(host.getVariableValue(id))),

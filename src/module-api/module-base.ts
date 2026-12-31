@@ -5,92 +5,66 @@ import type { Form } from './fields.ts'
 import {
 	makeSettings,
 	makeSettingsState,
-	resolveConfig,
 	type ConfigSource,
 	type ConfigDependency,
-	type Settings,
 	type SettingsState,
 } from './settings.ts'
 import { ModuleApi, Status } from './module-api.ts'
 import { ModuleStatus } from './module-status.ts'
 
-type Program<A = void> = Effect.Effect<A, never, ModuleApi | ModuleStatus>
-export interface Lifecycle<C> {
-	readonly init?: (config: C, isFirstInit: boolean) => Program
-	readonly configUpdated?: (config: C) => Program
-	readonly configure?: (config: C) => Program
-	readonly invalidConfig?: Program
-	readonly destroy?: Program
+type Services = ModuleApi | ModuleStatus
+// The two host requests that have no other home. Settings, statuses and cleanup have their own services.
+export interface HostHooks {
 	readonly http?: (
 		request: CompanionHTTPRequest,
-	) => Effect.Effect<CompanionHTTPResponse, never, ModuleApi | ModuleStatus | Scope.Scope>
-	readonly recording?: (active: boolean) => Effect.Effect<void, never, ModuleApi | ModuleStatus | Scope.Scope>
+	) => Effect.Effect<CompanionHTTPResponse, never, Services | Scope.Scope>
+	readonly recording?: (active: boolean) => Effect.Effect<void, never, Services | Scope.Scope>
 }
 
-type Setup<C, R> = Effect.Effect<Lifecycle<C> | void, never, R>
-export type Make<C, R> = Setup<C, R> | ((settings: Settings<C>) => Setup<C, R>)
+export type Make<R> = Effect.Effect<HostHooks | void, never, R>
 
 export class ModuleBase extends Context.Service<
 	ModuleBase,
 	{
-		readonly configure: (input: unknown, firstInit?: boolean) => Program
-		readonly http: Lifecycle<never>['http']
-		readonly recording: Lifecycle<never>['recording']
+		readonly configure: (input: unknown) => Effect.Effect<void, never, Services>
+		readonly http: HostHooks['http']
+		readonly recording: HostHooks['recording']
 	}
 >()('companion/ModuleBase') {
 	static layer<S extends Form, R>(
 		config: ConfigSource<S>,
-		make: Make<S['Type'], R | ConfigDependency<S>>,
+		make: Make<R | ConfigDependency<S>>,
 		state?: SettingsState<S['Type']>,
 	) {
 		type C = S['Type']
-		const ConfigValues = resolveConfig(config)
 		return Layer.effect(
 			this,
 			Effect.gen(function* () {
-				const badConfig = yield* ModuleStatus.create(Status.BadConfig)
+				const status = yield* ModuleStatus
+				const badConfig = yield* status.create(Status.BadConfig)
 				const ref = state ?? (yield* makeSettingsState<C>())
-				const { settings, accept, notify } = yield* makeSettings(ConfigValues.schema, ref)
+				const { settings, accept, notify } = yield* makeSettings(config.schema, ref)
 				const domains = yield* DomainRegistry.make
-				const setup = typeof make === 'function' ? make(settings) : make
-				const hooks: Lifecycle<C> =
-					(yield* setup.pipe(
-						Effect.provideService(ConfigValues, settings),
+				const hooks =
+					(yield* make.pipe(
+						Effect.provideService(config, settings),
 						Effect.provideService(DomainRegistry, domains),
 					)) ?? {}
-				const cleanup = hooks.destroy
-				if (cleanup) {
-					yield* Effect.addFinalizer(() => cleanup)
-				}
 				const lock = yield* Semaphore.make(1)
-				// Keep the original flag if the first valid configuration arrives after init.
-				let pendingInit: boolean | undefined
-				const apply = Effect.fn('ModuleBase.apply')(function* (next: C) {
-					if (pendingInit !== undefined) {
-						yield* hooks.init?.(next, pendingInit) ?? Effect.void
-					} else {
-						yield* hooks.configUpdated?.(next) ?? Effect.void
-					}
-					yield* hooks.configure?.(next) ?? Effect.void
-					yield* notify(Option.some(next))
-					yield* domains.refreshLabel
-					yield* badConfig.clear
-					pendingInit = undefined
-				})
-				const configure = Effect.fn('ModuleBase.configure')(function* (input: unknown, firstInit?: boolean) {
-					if (firstInit !== undefined) {
-						pendingInit = firstInit
-					}
+				const configure = Effect.fn('ModuleBase.configure')(function* (input: unknown) {
 					yield* accept(input).pipe(
 						Effect.matchEffect({
-							onFailure: () =>
-								badConfig
-									.set('Check the connection settings.')
-									.pipe(
-										Effect.andThen(notify(Option.none())),
-										Effect.andThen(hooks.invalidConfig ?? Effect.void),
-									),
-							onSuccess: apply,
+							onFailure: Effect.fn('ModuleBase.reject')(function* ({ message, details }) {
+								yield* badConfig.set(message)
+								yield* Effect.logWarning(`Invalid settings. ${details}`)
+								yield* notify(Option.none())
+							}),
+							onSuccess: Effect.fn('ModuleBase.apply')(function* (next: C) {
+								yield* notify(Option.some(next))
+								yield* domains.refreshLabel
+								yield* badConfig.clear
+								yield* status.ready
+							}),
 						}),
 					)
 				}, Semaphore.withPermit(lock))

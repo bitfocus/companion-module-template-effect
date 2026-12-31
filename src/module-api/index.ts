@@ -1,4 +1,4 @@
-export { Module } from './instance.ts'
+export { Module, toCompanion } from './instance.ts'
 export { ModuleApi, Status } from './module-api.ts'
 export { ModuleStatus, type StatusItem, type StatusReport, type StatusTracker } from './module-status.ts'
 export { Field } from './fields.ts'
@@ -7,14 +7,16 @@ export type { Definitions, Reaction } from './domain-registry.ts'
 export { Upgrade, UpgradeInput } from './upgrades.ts'
 export {
 	Connection,
-	ConnectionError,
 	CurrentConnection,
 	webSocketTransport,
 	type Session,
 	type Transport,
+	type WebSocketTarget,
 } from './connection.ts'
-export { Rpc, type RpcClient } from './rpc.ts'
-export { ModuleBase, type Lifecycle } from './module-base.ts'
+export { ConnectionError } from './connection-error.ts'
+export { tcpTransport, type TcpTarget } from './tcp.ts'
+export { Rpc, type HandshakeSession, type RpcClient, type SessionOptions } from './rpc.ts'
+export { ModuleBase, type HostHooks } from './module-base.ts'
 export { ActionContext, type ActionDefinition, type FeedbackDefinition } from './callbacks.ts'
 export type { ModuleCommands, RecordedAction, ActionDefinitions, FeedbackDefinitions } from './module-api.ts'
 export { Network, NetworkError, NetworkEvent } from './network.ts'

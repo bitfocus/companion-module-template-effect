@@ -17,6 +17,11 @@ export interface Definitions {
 	) => Effect.Effect<{ sections: CompanionPresetSection[]; definitions: CompanionPresetDefinitions }>
 }
 
+// Running callbacks belong to the mounted domain, so rebuilding its controls does not cancel them.
+export const CallbackScope = Context.Reference<Option.Option<Scope.Scope>>('companion/CallbackScope', {
+	defaultValue: () => Option.none(),
+})
+
 export type Reaction = Effect.Effect<void, { readonly message: string }, ModuleApi | ModuleStatus | Scope.Scope>
 
 export interface Installed {
@@ -199,6 +204,7 @@ export class DomainRegistry extends Context.Service<
 					const scope = yield* Scope.fork(lifetime)
 					yield* build.pipe(
 						Scope.provide(scope),
+						Effect.provideService(CallbackScope, Option.some(lifetime)),
 						Effect.flatMap((next) => commit(next, scope)),
 						Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
 					)

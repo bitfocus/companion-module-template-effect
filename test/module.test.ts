@@ -5,7 +5,7 @@ import {
 	type CompanionActionDefinitions,
 	type CompanionFeedbackDefinitions,
 } from '@companion-module/base'
-import ModuleInstance from '../src/module-api/entrypoint.ts'
+import ModuleInstance from '../src/entrypoint.ts'
 
 async function connect(t: TestContext, config: { target?: number; url?: string } = {}) {
 	let actions: CompanionActionDefinitions<{

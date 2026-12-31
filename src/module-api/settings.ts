@@ -11,7 +11,7 @@ import {
 	Struct,
 	SubscriptionRef,
 } from 'effect'
-import { configFields, type Form } from './fields.ts'
+import { configFields, describeIssues, type Form } from './fields.ts'
 import { ModuleApi } from './module-api.ts'
 
 export type ConfigEffect<S extends Form> = Effect.Effect<S, never, ModuleApi>
@@ -24,8 +24,25 @@ const CurrentConfig = Context.Reference<Option.Option<unknown>>('companion/Curre
 export const currentConfig = <F extends Schema.Struct.Fields>(fields: F) =>
 	Effect.map(CurrentConfig, Option.filter(Schema.is(Schema.Struct(fields))))
 
-export const generateConfig = <S extends Form>(config: ConfigEffect<S>, current: Option.Option<S['Type']>) =>
+export const generateConfig = <S extends Form>(config: ConfigEffect<S>, current: Option.Option<unknown>) =>
 	Effect.provideService(config, CurrentConfig, current)
+
+// The message is for the person at the settings form. The details are for the log.
+export class InvalidSettings extends Schema.TaggedError<InvalidSettings, { readonly brand: unique symbol }>()(
+	'InvalidSettings',
+	{ message: Schema.String, details: Schema.String },
+) {}
+
+const invalidSettings = (schema: Form) => (error: Schema.SchemaError) => {
+	const issues = describeIssues(schema, error)
+	const labels = [...new Set(issues.map(({ label }) => label))]
+	return new InvalidSettings({
+		message: `Check these settings: ${labels.join(', ')}.`,
+		details: issues.map(({ label, message }) => `${label}: ${message}`).join('; '),
+	})
+}
+
+const maxDependencies = 10
 
 type Configure<C> = (config: Option.Option<C>) => Effect.Effect<void>
 
@@ -35,6 +52,8 @@ export interface Selection<A> {
 	readonly onConfigure: (listener: Configure<A>) => Effect.Effect<void, never, Scope.Scope>
 	readonly get: Effect.Effect<Option.Option<A>>
 	readonly changes: Stream.Stream<A>
+	// Emits after the module saved settings itself. Saves from the form go to onConfigure.
+	readonly updated: Stream.Stream<void>
 }
 
 export interface Settings<C> extends Selection<C> {
@@ -47,14 +66,14 @@ export interface Settings<C> extends Selection<C> {
 export function configValues<S extends Form>(schema: ConfigEffect<S>) {
 	return class ConfigValues extends Context.Service<ConfigValues, Settings<S['Type']>>()('companion/ConfigValues') {
 		static readonly schema = schema
+		// Follow part of the settings without reading the service first.
+		static readonly select = <A>(selector: (config: S['Type']) => A) =>
+			this.use((settings) => Effect.succeed(settings.select(selector)))
 	}
 }
 
-export type ConfigSource<S extends Form> = ConfigEffect<S> | ReturnType<typeof configValues<S>>
-export type ConfigDependency<S extends Form> = ReturnType<typeof configValues<S>>['Identifier']
-
-export const resolveConfig = <S extends Form>(source: ConfigSource<S>) =>
-	'schema' in source ? source : configValues(source)
+export type ConfigSource<S extends Form> = ReturnType<typeof configValues<S>>
+export type ConfigDependency<S extends Form> = ConfigSource<S>['Identifier']
 
 // Keep the last valid snapshot for schema generation even when a bad edit
 // suspends the connection and blocks device writes.
@@ -91,16 +110,42 @@ export const makeSettings = Effect.fn('Module.settings')(function* <S extends Fo
 	const api = yield* ModuleApi
 	const schemaFor = (current: Option.Option<C>) =>
 		generateConfig(config, current).pipe(Effect.provideService(ModuleApi, api))
+	// Decode what is usable on its own. Fields that depend on the rest fall back to their defaults.
+	const readUsable = Effect.fn('Settings.readUsable')(function* (schema: S, input: unknown) {
+		const decode = api.json.decode<C>(schema)
+		return yield* decode(input, { errors: 'all' }).pipe(
+			Effect.catch((error) => {
+				const rejected = new Set(describeIssues(schema, error).map(({ id }) => id))
+				const entries = Object.entries(Predicate.isObject(input) ? input : {})
+				return decode(Object.fromEntries(entries.filter(([key]) => !rejected.has(key))))
+			}),
+			Effect.option,
+		)
+	})
+	// One field can decide the choices of the next. Repeat until nothing more can be read.
+	const readSaved = Effect.fn('Settings.readSaved')(function* (input: unknown) {
+		let known = Option.none<C>()
+		for (let pass = 0; pass < maxDependencies; pass++) {
+			const next = yield* readUsable(yield* schemaFor(known), input)
+			if (Equal.equals(next, known)) {
+				return known
+			}
+			known = next
+		}
+		return known
+	})
 	const accept = (input: unknown) =>
 		SubscriptionRef.modifySomeEffect(
 			ref,
 			Effect.fn('Settings.accept')(function* (current) {
 				const previous = current.lastValid
-				const schema = yield* schemaFor(previous)
+				// After a restart, the form depends on what was saved. Read that before building it.
+				const schema = yield* schemaFor(Option.isSome(previous) ? previous : yield* readSaved(input))
 				const result = yield* api.json
-					.decode<C>(schema)(input)
+					.decode<C>(schema)(input, { errors: 'all' })
 					.pipe(
 						Effect.map((decoded) => keepStored(schema, previous, decoded)),
+						Effect.mapError(invalidSettings(schema)),
 						Effect.result,
 					)
 				const state = Result.isSuccess(result)
@@ -122,18 +167,30 @@ export const makeSettings = Effect.fn('Module.settings')(function* <S extends Fo
 				if (Equal.equals(previous, next)) {
 					return Option.none()
 				}
-				const schema = yield* schemaFor(current)
-				const changedSecret = configFields(schema).some(
-					({ id, type }) =>
-						type === 'secret-text' &&
-						Predicate.hasProperty(previous, id) &&
-						Predicate.hasProperty(next, id) &&
-						!Equal.equals(previous[id], next[id]),
+				const save = Effect.fn('Settings.save')(function* (schema: S) {
+					const changedSecret = configFields(schema).some(
+						({ id, type }) =>
+							type === 'secret-text' &&
+							Predicate.hasProperty(previous, id) &&
+							Predicate.hasProperty(next, id) &&
+							!Equal.equals(previous[id], next[id]),
+					)
+					yield* api.saveConfig(schema)(next, changedSecret ? 'all' : 'config')
+				})
+				// A new list and a choice from it can be saved together. A choice that has just left the list
+				// must not block the new list either, so what was valid before the change is accepted too.
+				yield* save(yield* schemaFor(Option.some(next))).pipe(
+					Effect.catch((error) =>
+						schemaFor(current).pipe(
+							Effect.flatMap(save),
+							Effect.mapError(() => error),
+						),
+					),
 				)
-				yield* api.saveConfig(schema)(next, changedSecret ? 'all' : 'config')
 				return Option.some({ lastValid: Option.some(next), active: true })
 			}),
 		)
+	const updates = yield* SubscriptionRef.make(0)
 	const listeners = new Set<Configure<C>>()
 	const notify = (config: Option.Option<C>) =>
 		Effect.forEach(listeners, (listener) => listener(config), { discard: true })
@@ -149,6 +206,10 @@ export const makeSettings = Effect.fn('Module.settings')(function* <S extends Fo
 			Stream.filter(Option.isSome),
 			Stream.map((some) => some.value),
 		),
+		updated: SubscriptionRef.changes(updates).pipe(
+			Stream.drop(1),
+			Stream.map(() => undefined),
+		),
 	}
 	const settings: Settings<C> = {
 		...current,
@@ -156,8 +217,9 @@ export const makeSettings = Effect.fn('Module.settings')(function* <S extends Fo
 			onConfigure: (listener) => current.onConfigure((config) => listener(Option.map(config, selector))),
 			get: current.get.pipe(Effect.map(Option.map(selector))),
 			changes: current.changes.pipe(Stream.map(selector), Stream.changes),
+			updated: current.updated,
 		}),
-		update,
+		update: (change) => update(change).pipe(Effect.andThen(SubscriptionRef.update(updates, (count) => count + 1))),
 	}
 	return { settings, accept, notify }
 })

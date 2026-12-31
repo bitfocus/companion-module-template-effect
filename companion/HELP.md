@@ -6,14 +6,14 @@ Set **Target count** to a whole number from 1 to 9999. The default is 10. Leave 
 
 - **Count up** adds one, shows the count and target, and turns green once the count reaches the target.
 - **Reset count** sets the count to zero and keeps the remote activity history.
-- **Request sources** asks the connected server for its current list of sources. Each source gets a preset that selects it and highlights the selection. Its button text follows name changes.
+- **Request sources** asks the connected server for its current list of sources. Pressing it offline only logs a warning. Each source gets a preset that selects it and highlights the selection. Its button text follows name changes.
 - **Clear remote activity** appears while connected and shows the number of updates and the last increment for this session. It turns blue when updates arrive. Press it to clear the history and keep the count.
 
 ## Remote input
 
 Enter a trusted WebSocket address starting with `ws://` or `wss://`. Prefer `wss://` on a network. Send one JSON object per message, for example `{"amount":3}`. The amount must be a whole number from 1 to 9999. Every valid message adds to the count and updates the activity history. Local presses do not change that history.
 
-The connection retries temporary failures automatically. Local buttons still work during an outage. Remote activity values clear on disconnect and start from zero on reconnect. Messages sent while disconnected may be missed. Correct the settings and save again if Companion reports a configuration or authentication error.
+The connection retries temporary failures automatically, and notices within about 30 seconds when a server disappears. Local buttons still work during an outage. Remote activity values clear on disconnect and start from zero on reconnect. Messages sent while disconnected may be missed. Correct the settings and save again if Companion reports a configuration or authentication error.
 
 ## Custom buttons
 
@@ -33,7 +33,7 @@ Set **Manual source count** to 0 for automatic discovery. Companion remembers th
 
 For offline programming, set a count from 1 to 1024. This fixes the source IDs to 1 through that count. Discovered names still appear for matching IDs. Return to 0 to follow the device's full list.
 
-While connected, press **Request sources** to send `{"command":"requestSources"}` to the server. The server can reply with its current inventory or announce changes on its own.
+Press **Request sources** to send `{"command":"requestSources"}` to the server. The server can reply with its current inventory or announce changes on its own.
 
 A server can announce a complete list of sources with a message such as `{"model":"Router Mini","sources":[{"id":2,"label":"Camera"},{"id":7,"label":"Replay"}]}`. The **Select source** action changes the local selection, and **Source selected** highlights the corresponding button. This example does not send routing commands.
 

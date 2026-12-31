@@ -38,6 +38,8 @@ export class ModuleStatus extends Context.Service<
 		// Both start silent, and clear themselves when the scope that created them closes.
 		readonly create: (status: Status) => Effect.Effect<StatusItem, never, Scope.Scope>
 		readonly track: Effect.Effect<StatusTracker, never, Scope.Scope>
+		// Publish the current state even if nothing has been reported, so a healthy module says so.
+		readonly ready: Effect.Effect<void>
 		readonly get: Effect.Effect<Option.Option<StatusReport>>
 		readonly changes: Stream.Stream<StatusReport>
 	}
@@ -46,16 +48,12 @@ export class ModuleStatus extends Context.Service<
 		const current = yield* SubscriptionRef.make<StatusReport | undefined>(undefined)
 		let reports = new Map<symbol, StatusReport>()
 		// Serialize the host write with the snapshot. A failed write can be retried.
-		const update = (source: symbol, report?: StatusReport) =>
+		const publishNext = (change: () => Map<symbol, StatusReport> | undefined) =>
 			SubscriptionRef.updateSomeEffect(current, (previous) =>
 				Effect.sync(() => {
-					if (Equal.equals(reports.get(source), report)) {
+					const next = change()
+					if (!next) {
 						return Option.none()
-					}
-					const next = new Map(reports)
-					next.delete(source)
-					if (report) {
-						next.set(source, report)
 					}
 					// At equal priority the most recently changed source wins.
 					let effective: StatusReport = { status: Status.Ok }
@@ -72,6 +70,18 @@ export class ModuleStatus extends Context.Service<
 					return changed ? Option.some(effective) : Option.none()
 				}),
 			)
+		const update = (source: symbol, report?: StatusReport) =>
+			publishNext(() => {
+				if (Equal.equals(reports.get(source), report)) {
+					return undefined
+				}
+				const next = new Map(reports)
+				next.delete(source)
+				if (report) {
+					next.set(source, report)
+				}
+				return next
+			})
 		const track = Effect.gen(function* () {
 			const source = Symbol('status')
 			const scope = yield* Effect.scope
@@ -90,6 +100,7 @@ export class ModuleStatus extends Context.Service<
 			create: (status) =>
 				Effect.map(track, ({ set, clear }) => ({ set: (message) => set(status, message), clear })),
 			track,
+			ready: publishNext(() => reports),
 			get: SubscriptionRef.get(current).pipe(Effect.map(Option.fromUndefinedOr)),
 			changes: SubscriptionRef.changes(current).pipe(Stream.filter(Predicate.isNotUndefined)),
 		})

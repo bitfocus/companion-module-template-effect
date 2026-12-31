@@ -6,7 +6,7 @@ import { TestClock } from 'effect/testing'
 import { Socket } from 'effect/socket'
 import { BaseConfig, ConfigValues } from '../src/config.ts'
 import { Device } from '../src/device.ts'
-import { discovery } from '../src/domains/sources.ts'
+import { saveInventory } from '../src/domains/sources.ts'
 import { makeSettings, makeSettingsState } from '../src/module-api/settings.ts'
 import definition from '../src/main.ts'
 import { ModuleBase } from '../src/module-api/module-base.ts'
@@ -21,8 +21,11 @@ import {
 	webSocketTransport,
 	type Session,
 } from '../src/module-api/index.ts'
-import { supervise } from '../src/module-api/connection.ts'
+import { makeSupervisor, supervise } from '../src/module-api/connection.ts'
 import { testApi, withDomains } from './api.ts'
+
+// Messages cross a few fibers on their way to a domain.
+const settle = TestClock.adjust(Duration.millis(1)).pipe(Effect.repeat({ times: 5 }), Effect.asVoid)
 
 function runtime(statuses: Status[]) {
 	return Layer.mergeAll(
@@ -96,14 +99,14 @@ await test('a stalled open times out, switching cancels retry, and scope closure
 		),
 	}
 	const program = Effect.gen(function* () {
-		const connection = yield* Connection.make()
-		yield* connection.replace(Option.some(stalled), Effect.void)
+		const connection = yield* makeSupervisor()
+		yield* connection.replace(Option.some(stalled))
 		yield* TestClock.adjust(Duration.seconds(10))
 		assert.deepEqual(events, ['aborted'])
 		assert.equal(statuses.at(-1), Status.ConnectionFailure)
-		yield* connection.replace(Option.some(healthy), Effect.void)
+		yield* connection.replace(Option.some(healthy))
 		yield* TestClock.adjust(Duration.minutes(1))
-		yield* connection.replace(Option.some(healthy), Effect.void)
+		yield* connection.replace(Option.some(healthy))
 		assert.deepEqual(events, ['aborted', 'connected'])
 		assert.equal(statuses.at(-1), Status.Ok)
 	})
@@ -141,8 +144,8 @@ await test('commands use the current session of their own client and are never r
 	const program = Effect.gen(function* () {
 		const one = yield* makeClient
 		const two = yield* makeClient
-		const first = yield* Connection.make()
-		const second = yield* Connection.make()
+		const first = yield* makeSupervisor()
+		const second = yield* makeSupervisor()
 		const send = one.send({ value: 1 })
 		assert.ok(Schema.is(ConnectionError)(yield* Effect.flip(send)))
 		yield* first.replace(Option.some(one.session(webSocketTransport('ws://one'))))
@@ -187,7 +190,7 @@ await test('closing a session fails blocked and queued writes without sending th
 			incoming: Schema.String,
 			outgoing: Schema.String,
 		})
-		const supervisor = yield* Connection.make()
+		const supervisor = yield* makeSupervisor()
 		yield* supervisor.replace(Option.some(client.session(webSocketTransport('ws://one'))))
 		yield* tick
 		socket.readyState = 1
@@ -210,28 +213,24 @@ await test('closing a session fails blocked and queued writes without sending th
 
 await test('an inventory is saved only for the connection that sent it', async () => {
 	const saves: unknown[] = []
-	const save = Effect.fn('Test.save')(
-		function* (from: string) {
-			const { settings, accept } = yield* makeSettings(BaseConfig, yield* makeSettingsState<BaseConfig>())
-			yield* accept({ url: 'ws://new' })
-			const inventory = '{"sources":[{"id":1,"label":"Camera"}]}'
-			const device = yield* Device.make
-			const session = device.session({
-				key: from,
-				open: Effect.succeed({ listen: (receive) => receive(inventory), write: () => Effect.void }),
-			})
-			yield* Domain.mount([discovery]).pipe(
-				Effect.provideService(Device, device),
-				Effect.provideService(ConfigValues, settings),
-				Effect.provideService(CurrentConnection, { key: from }),
-			)
-			const { listen } = yield* session.open
-			yield* listen
-			yield* TestClock.adjust(Duration.millis(1))
-		},
-		withDomains,
-		Effect.scoped,
-	)
+	const save = Effect.fn('Test.save')(function* (from: string) {
+		const { settings, accept } = yield* makeSettings(BaseConfig, yield* makeSettingsState<BaseConfig>())
+		yield* accept({ url: 'ws://new' })
+		const inventory = '{"sources":[{"id":1,"label":"Camera"}]}'
+		const device = yield* Device.make
+		const session = device.session({
+			key: from,
+			open: Effect.succeed({ listen: (receive) => receive(inventory), write: () => Effect.void }),
+		})
+		yield* saveInventory.pipe(
+			Effect.provideService(Device, device),
+			Effect.provideService(ConfigValues, settings),
+			Effect.provideService(CurrentConnection, { key: from }),
+		)
+		const { listen } = yield* session.open
+		assert.equal((yield* Effect.flip(listen)).message, 'Connection closed')
+		yield* settle
+	}, Effect.scoped)
 	const api = testApi(
 		{
 			setActionDefinitions: () => Effect.void,
@@ -287,12 +286,12 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 	const program = Effect.gen(function* () {
 		const { configure } = yield* ModuleBase
 		yield* configure(config)
-		yield* TestClock.adjust(Duration.millis(1))
+		yield* settle
 		assert.equal(statuses.at(-1), Status.Connecting)
 		assert.equal(activity(), undefined)
-		assert.equal(request(), undefined)
+		assert.ok(request())
 		sockets[0].dispatchEvent(new Event('open'))
-		yield* TestClock.adjust(Duration.millis(1))
+		yield* settle
 		assert.equal(statuses.at(-1), Status.Ok)
 		const oldRequest = request()
 		assert.ok(oldRequest)
@@ -302,7 +301,7 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 		for (const message of ['{', '{}', '{"amount":0}', '{"amount":4}']) {
 			sockets[0].receive(message)
 		}
-		yield* TestClock.adjust(Duration.millis(1))
+		yield* settle
 		assert.equal(publications, 4)
 		assert.deepEqual(values, { count: 4, target: 10, updates: 1, lastAmount: 4 })
 		yield* configure({ ...config, target: 6 })
@@ -315,25 +314,22 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 		assert.equal(sockets.length, 2)
 		assert.ok(sockets[0].closed)
 		assert.equal(activity(), undefined)
-		assert.equal(request(), undefined)
+		yield* oldRequest.callback(event)
 		assert.ok(actions.add)
 		assert.equal(values.updates, undefined)
 		assert.equal(values.lastAmount, undefined)
 		sockets[1].dispatchEvent(new Event('open'))
-		yield* TestClock.adjust(Duration.millis(1))
+		yield* settle
 		assert.ok(activity())
+		assert.equal(sockets[1].sent.length, 0)
 		yield* oldRequest.callback(event)
 		assert.equal(sockets[0].sent.length, 1)
-		assert.equal(sockets[1].sent.length, 0)
-		const freshRequest = request()
-		assert.ok(freshRequest)
-		yield* freshRequest.callback(event)
 		assert.deepEqual(sockets[1].sent, ['{"command":"requestSources"}'])
 		assert.equal(values.updates, 0)
 		assert.equal(values.lastAmount, 0)
 		sockets[0].receive('{"amount":10}')
 		sockets[1].receive('{"amount":3}')
-		yield* TestClock.adjust(Duration.millis(1))
+		yield* settle
 		yield* old.callback({
 			actionId: 'clearActivity',
 			options: {},
@@ -345,13 +341,13 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 		yield* configure({ url: 'https://invalid' })
 		assert.ok(sockets[1].closed)
 		assert.equal(activity(), undefined)
-		assert.equal(request(), undefined)
+		yield* oldRequest.callback(event)
 		assert.equal(values.updates, undefined)
 		yield* TestClock.adjust(Duration.minutes(1))
 		assert.equal(sockets.length, 2)
 		assert.equal(statuses.at(-1), Status.BadConfig)
 		yield* configure(config)
-		yield* TestClock.adjust(Duration.millis(1))
+		yield* settle
 		assert.equal(sockets.length, 3)
 		assert.equal(statuses.at(-1), Status.Connecting)
 	})
@@ -364,22 +360,25 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 await test('mounted connections reuse live sessions and retry terminal failures on an identical save', async () => {
 	const attempts: string[] = []
 	const closed: string[] = []
-	const live = ModuleBase.layer(BaseConfig, (settings) =>
-		Connection.mount(
-			settings.select(({ url }) => url),
-			{
-				session: Option.map((key) => ({
-					key,
-					open: Effect.gen(function* () {
-						attempts.push(key)
-						if (attempts.length === 1) {
-							return yield* new ConnectionError({ kind: 'authentication', message: 'Denied' })
-						}
-						yield* Effect.addFinalizer(() => Effect.sync(() => closed.push(key)))
-						return { listen: Effect.never }
-					}),
-				})),
-			},
+	const live = ModuleBase.layer(
+		ConfigValues,
+		ConfigValues.use((settings) =>
+			Connection.mount(
+				settings.select(({ url }) => url),
+				{
+					session: Option.map((key) => ({
+						key,
+						open: Effect.gen(function* () {
+							attempts.push(key)
+							if (attempts.length === 1) {
+								return yield* new ConnectionError({ kind: 'authentication', message: 'Denied' })
+							}
+							yield* Effect.addFinalizer(() => Effect.sync(() => closed.push(key)))
+							return { listen: Effect.never }
+						}),
+					})),
+				},
+			),
 		),
 	).pipe(Layer.provideMerge(runtime([])))
 	const program = Effect.gen(function* () {
@@ -409,20 +408,23 @@ await test('mounted connections reuse live sessions and retry terminal failures 
 
 await test('a connection restarts when any selected setting changes, even at the same address', async () => {
 	const opened: number[] = []
-	const live = ModuleBase.layer(BaseConfig, (settings) =>
-		Connection.mount(
-			// The target stands in for a credential that is not part of the address.
-			settings.select(({ url, target }) => ({ url, target })),
-			{
-				session: ({ url, target }) =>
-					Option.map(url, (key) => ({
-						key,
-						open: Effect.sync(() => {
-							opened.push(target)
-							return { listen: Effect.never }
-						}),
-					})),
-			},
+	const live = ModuleBase.layer(
+		ConfigValues,
+		ConfigValues.use((settings) =>
+			Connection.mount(
+				// The target stands in for a credential that is not part of the address.
+				settings.select(({ url, target }) => ({ url, target })),
+				{
+					session: ({ url, target }) =>
+						Option.map(url, (key) => ({
+							key,
+							open: Effect.sync(() => {
+								opened.push(target)
+								return { listen: Effect.never }
+							}),
+						})),
+				},
+			),
 		),
 	).pipe(Layer.provideMerge(runtime([])))
 	const program = Effect.gen(function* () {
@@ -492,7 +494,7 @@ await test('discovery updates only the affected definitions and keeps source IDs
 	const live = ModuleBase.layer(definition.config, definition.make).pipe(
 		Layer.provideMerge(Layer.merge(api, transport)),
 	)
-	const tick = TestClock.adjust(Duration.millis(1))
+	const tick = settle
 	const program = Effect.gen(function* () {
 		const { configure } = yield* ModuleBase
 		yield* configure({ url: 'ws://one' })
@@ -601,7 +603,7 @@ await test('discovery updates only the affected definitions and keeps source IDs
 		assert.equal(action(), undefined)
 		assert.equal(feedbacks.sourceSelected, undefined)
 		assert.equal(presets.select_2, undefined)
-		assert.equal(presets.requestSources, undefined)
+		assert.ok(presets.requestSources)
 		assert.ok(actions.add)
 		assert.equal(actions.clearActivity, undefined)
 		assert.equal(values.count, 3)
@@ -796,8 +798,8 @@ await test('supervisors report independently and recover to the outstanding disc
 	const statuses: Status[] = []
 	const program = Effect.gen(function* () {
 		const inventory = yield* ModuleStatus.create(Status.UnknownWarning)
-		const primary = yield* Connection.make()
-		const backup = yield* Connection.make()
+		const primary = yield* makeSupervisor()
+		const backup = yield* makeSupervisor()
 		const healthy = Option.some({ key: 'live', open: Effect.succeed({ listen: Effect.never }) })
 		const failed = Option.some({
 			key: 'denied',
@@ -849,7 +851,7 @@ await test('session setup runs before listening and releases resources before ea
 					}),
 			),
 		})
-		const connection = yield* Connection.make({
+		const connection = yield* makeSupervisor({
 			whileConnected: Effect.gen(function* () {
 				events.push('mount')
 				yield* Effect.addFinalizer(() =>
@@ -916,7 +918,7 @@ await test('a session can mount only dynamic controls and disconnect cancels act
 					}),
 			}),
 		)
-		const connection = yield* Connection.make({ whileConnected: Domain.mount([device]) })
+		const connection = yield* makeSupervisor({ whileConnected: Domain.mount([device]) })
 		const session = Option.some({ key: 'device', open: Effect.succeed({ listen: Effect.never }) })
 		const tick = TestClock.adjust(Duration.millis(1))
 		yield* connection.replace(session)
@@ -1003,7 +1005,7 @@ await test('a stable session reconnects immediately and resets the retry delay',
 		}),
 	}
 	const program = Effect.gen(function* () {
-		const connection = yield* Connection.make()
+		const connection = yield* makeSupervisor()
 		yield* connection.replace(Option.some(session))
 		yield* TestClock.adjust(Duration.seconds(30))
 		assert.equal(opens, 2)

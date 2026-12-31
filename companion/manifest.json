@@ -14,7 +14,7 @@
 		"type": "node26",
 		"api": "nodejs-ipc",
 		"apiVersion": "0.0.0",
-		"entrypoint": "../dist/module-api/entrypoint.js"
+		"entrypoint": "../dist/entrypoint.js"
 	},
 	"legacyIds": [],
 	"manufacturer": "Example",

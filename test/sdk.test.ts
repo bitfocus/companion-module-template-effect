@@ -85,33 +85,39 @@ await test('lifecycle effects access shared services, configuration, independent
 			key: Field.secret({ label: label + ' Key' }),
 		})
 	})
-	type Config = Effect.Success<typeof config>['Type']
+	const ConfigValues = Module.configValues(config)
 	const calls: string[] = []
 	const { Instance } = toCompanion(
 		Module.define({
-			config,
+			config: ConfigValues,
 			options: { disableNewConfigLayout: true },
 			make: Effect.gen(function* () {
 				const device = yield* Device
-				return {
-					init: Effect.fn('Test.init')(function* (settings: Config, first: boolean) {
-						const api = yield* ModuleApi
-						assert.equal(yield* api.id, 'one')
-						assert.equal((yield* api.instanceOptions).disableNewConfigLayout, true)
-						yield* api.setInstanceOptions({ disableVariableValidation: true })
-						assert.equal(Redacted.value(settings.key), 'abc')
-						yield* device.record('init ' + settings.port + ' ' + first)
-						yield* api
-							.saveConfig(yield* config)(settings, 'secrets')
-							.pipe(Effect.orDie)
-						yield* api
-							.saveConfig(yield* config)(settings, 'config')
-							.pipe(Effect.orDie)
+				const api = yield* ModuleApi
+				const settings = yield* ConfigValues
+				assert.equal(yield* api.id, 'one')
+				assert.equal((yield* api.instanceOptions).disableNewConfigLayout, true)
+				yield* api.setInstanceOptions({ disableVariableValidation: true })
+				const save = api.saveConfig(yield* config)
+				let saved = false
+				yield* settings.onConfigure(
+					Option.match({
+						onNone: () => Effect.void,
+						onSome: Effect.fn('Test.configure')(function* (current) {
+							yield* device.record('configure ' + current.port)
+							if (!saved) {
+								saved = true
+								assert.equal(Redacted.value(current.key), 'abc')
+								yield* save(current, 'secrets').pipe(Effect.orDie)
+								yield* save(current, 'config').pipe(Effect.orDie)
+							}
+						}),
 					}),
-					configUpdated: (settings: Config) => device.record('update ' + settings.port),
+				)
+				yield* Effect.addFinalizer(() => device.record('destroy'))
+				return {
 					http: ({ path }: { path: string }) => device.record(path).pipe(Effect.as({ status: 201 })),
 					recording: (active: boolean) => device.record('record ' + active),
-					destroy: device.record('destroy'),
 				}
 			}).pipe(
 				Effect.provideService(Device, {
@@ -163,7 +169,7 @@ await test('lifecycle effects access shared services, configuration, independent
 	})
 	assert.equal(response.status, 201)
 	await instance.destroy()
-	assert.deepEqual(calls, ['init 1234 true', 'update 1234', 'record true', '/test', 'destroy'])
+	assert.deepEqual(calls, ['configure 1234', 'configure 1234', 'record true', '/test', 'destroy'])
 })
 
 await test('full definitions compose with domain actions and preserve host context, results and cancellation', async (t) => {
@@ -246,7 +252,10 @@ await test('full definitions compose with domain actions and preserve host conte
 		checkFeedbacksById: t.mock.fn(),
 		updateStatus() {},
 	}
-	const { Instance } = toCompanion({ config: Effect.succeed(config), make: Domain.mount([device]) })
+	const { Instance } = toCompanion({
+		config: Module.configValues(Effect.succeed(config)),
+		make: Domain.mount([device]),
+	})
 	const instance = new Instance(host)
 	t.after(() => instance.destroy())
 	await instance.init({})
@@ -330,7 +339,10 @@ await test('host commands retain argument order, batching, nullable values and o
 		oscSend: save('osc'),
 		updateStatus: save('status'),
 	}
-	const { Instance } = toCompanion({ config: Effect.succeed(Schema.Struct({})), make: Effect.succeed({}) })
+	const { Instance } = toCompanion({
+		config: Module.configValues(Effect.succeed(Schema.Struct({}))),
+		make: Effect.succeed({}),
+	})
 	const instance = new Instance(host)
 	t.after(() => instance.destroy())
 	const program = Effect.gen(function* () {
@@ -345,10 +357,9 @@ await test('host commands retain argument order, batching, nullable values and o
 		yield* api.unsubscribeFeedbacks('c')
 		yield* api.recordAction({ actionId: 'capture', options: { value: 1 }, delay: Duration.millis(20) }, 'unique')
 		yield* api.oscSend('127.0.0.1', 9000, '/set', [{ type: 'f', value: 0.5 }])
-		yield* api.updateStatus(Status.Ok)
 	})
 	await Effect.runPromise(program.pipe(Effect.provide(ModuleApi.layer(instance, () => assert.fail()))))
-	assert.deepEqual(calls, ['all', 'types', 'ids', 'sub', 'unsub', 'unsub-feedback', 'record', 'osc', 'status'])
+	assert.deepEqual(calls, ['all', 'types', 'ids', 'sub', 'unsub', 'unsub-feedback', 'record', 'osc'])
 	assert.deepEqual(host.checkFeedbacks.mock.calls[0].arguments, [['a', 'b']])
 	assert.deepEqual(host.checkFeedbacksById.mock.calls[0].arguments, [['c', 'd']])
 	assert.deepEqual(host.subscribeActions.mock.calls[0].arguments, [['a', 'b']])
@@ -359,5 +370,4 @@ await test('host commands retain argument order, batching, nullable values and o
 		'unique',
 	])
 	assert.deepEqual(host.oscSend.mock.calls[0].arguments, ['127.0.0.1', 9000, '/set', [{ type: 'f', value: 0.5 }]])
-	assert.deepEqual(host.updateStatus.mock.calls[0].arguments, [Status.Ok, null])
 })

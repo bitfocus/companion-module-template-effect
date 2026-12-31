@@ -1,7 +1,7 @@
 import type { InstanceBase } from '@companion-module/base'
 import { Effect, Layer } from 'effect'
 import { DomainRegistry } from '../src/module-api/domain-registry.ts'
-import ModuleInstance from '../src/module-api/entrypoint.ts'
+import ModuleInstance from '../src/entrypoint.ts'
 import { ModuleApi, ActionContext } from '../src/module-api/index.ts'
 
 // Isolated domain tests run without ModuleBase. Match its instance scope.

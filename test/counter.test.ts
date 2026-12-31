@@ -25,6 +25,7 @@ const mountCounter = Effect.gen(function* () {
 		Effect.provideService(Device, {
 			receive: () => Stream.empty,
 			send: () => Effect.void,
+			request: () => Effect.never,
 			session: ({ key }) => ({ key, open: Effect.succeed({ listen: Effect.never }) }),
 		}),
 		Effect.provideService(ConfigValues, settings),

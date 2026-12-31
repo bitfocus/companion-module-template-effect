@@ -3,7 +3,7 @@ import { ConfigValues, Discovery, sourceChoices, type Source } from '../config.t
 import { Device } from '../device.ts'
 import { CurrentConnection, Domain, Field } from '../module-api/index.ts'
 
-// Available as soon as the device connects, even before the first inventory.
+// Always available. Pressing it offline logs that the device is disconnected.
 export const discovery = Domain.define({
 	name: 'Source discovery',
 	variables: Schema.Struct({}),
@@ -16,30 +16,29 @@ export const discovery = Domain.define({
 			press: { id: 'requestSources', options: {} },
 		},
 	}),
-	handlers: Effect.fn('Discovery.handlers')(function* () {
-		const settings = yield* ConfigValues
-		const device = yield* Device
-		const { key: url } = yield* CurrentConnection
-
-		// The settings can move to another URL while a message from this session is still in flight.
-		const save = (inventory: typeof Discovery.Type) =>
-			settings.update((current) =>
-				Option.contains(current.url, url) ? { ...current, detected: { url, device: inventory } } : current,
-			)
-		return {
-			reactions: [
-				device
-					.receive(Discovery)
-					.pipe(
-						Stream.runForEach((inventory) =>
-							save(inventory).pipe(Effect.catch((error) => Effect.logWarning(error.message))),
-						),
-					),
-			],
-			actions: { requestSources: () => device.send({ command: 'requestSources' }) },
-			feedbacks: {},
-		}
+	uses: { device: Device },
+	handlers: ({ device }) => ({
+		actions: { requestSources: () => device.send({ command: 'requestSources' }) },
+		feedbacks: {},
 	}),
+})
+
+// Runs once per connection, because an inventory belongs to the address that sent it.
+// The settings can move to another URL while a message from this session is still in flight.
+export const saveInventory = Effect.gen(function* () {
+	const settings = yield* ConfigValues
+	const device = yield* Device
+	const { key: url } = yield* CurrentConnection
+	const save = (inventory: typeof Discovery.Type) =>
+		settings.update((current) =>
+			Option.contains(current.url, url) ? { ...current, detected: { url, device: inventory } } : current,
+		)
+	yield* device.receive(Discovery).pipe(
+		Stream.runForEach((inventory) =>
+			save(inventory).pipe(Effect.catch((error) => Effect.logWarning(error.message))),
+		),
+		Effect.forkScoped({ startImmediately: true }),
+	)
 })
 
 // The router supplies the IDs and names. Renaming an input must not invalidate saved buttons.
@@ -86,21 +85,21 @@ function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<So
 				yield* api.setVariableValues({ selectedSource: active.label })
 				yield* api.checkFeedbacks('sourceSelected')
 			}, Effect.uninterruptible)
-			return Effect.succeed({
+			return {
 				reactions: [refresh],
 				actions: { selectSource: select },
 				feedbacks: {
 					sourceSelected: ({ source }) => Ref.get(selected).pipe(Effect.map(Option.contains(source))),
 				},
-			})
+			}
 		},
 	})
 }
 
 export const sources = Effect.gen(function* () {
-	const settings = yield* ConfigValues
+	const choices = yield* ConfigValues.select(sourceChoices)
 	const selected = yield* Ref.make(Option.none<Source['id']>())
-	const inventory = settings.select(sourceChoices).changes.pipe(
+	const inventory = choices.changes.pipe(
 		Stream.tap((items) =>
 			Ref.update(
 				selected,

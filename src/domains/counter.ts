@@ -52,11 +52,13 @@ export const counter = Domain.define({
 		},
 		reset: { name: 'Reset count', text: 'Reset', press: { id: 'reset', options: {} } },
 	}),
-	handlers: Effect.fn('Counter.handlers')(function* ({ api, publish }) {
-		const settings = yield* ConfigValues
-		const state = yield* Ref.make(Option.none<State>())
-		const writes = yield* Semaphore.make(1)
-
+	uses: {
+		device: Device,
+		targets: ConfigValues.select(({ target }) => target),
+		state: Ref.make(Option.none<State>()),
+		writes: Semaphore.make(1),
+	},
+	handlers: ({ api, publish, device, targets, state, writes }) => {
 		const commit = Effect.fn('Counter.commit')(function* (previous: Option.Option<State>, next: State) {
 			if (Option.isSome(previous) && Equal.equals(previous.value, next)) {
 				return
@@ -85,10 +87,9 @@ export const counter = Domain.define({
 
 		const add = ({ amount }: typeof AddOptions.Type) => update((count) => count + amount)
 
-		const device = yield* Device
 		return {
 			reactions: [
-				settings.select(({ target }) => target).changes.pipe(Stream.runForEach(updateTarget)),
+				targets.changes.pipe(Stream.runForEach(updateTarget)),
 				device
 					.receive(Increment)
 					.pipe(
@@ -106,5 +107,5 @@ export const counter = Domain.define({
 				remaining: () => Ref.get(state).pipe(Effect.map(Option.map(remaining)), Effect.map(Option.getOrNull)),
 			},
 		}
-	}),
+	},
 })

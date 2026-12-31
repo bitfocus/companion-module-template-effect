@@ -1,6 +1,7 @@
-import { Socket } from 'effect/socket'
+import type { Socket } from 'effect/socket'
 import { InstanceBase, type InstanceBaseOptions, type JsonObject } from '@companion-module/base'
 import { Effect, Layer, ManagedRuntime, Predicate, type Scope, SubscriptionRef } from 'effect'
+import { webSocketConstructor } from './connection.ts'
 import type { DomainRegistry } from './domain-registry.ts'
 import { configFields, type Form } from './fields.ts'
 import type { ModuleStatus } from './module-status.ts'
@@ -10,17 +11,16 @@ import {
 	currentConfig,
 	generateConfig,
 	makeSettingsState,
-	resolveConfig,
 	type ConfigSource,
 	type ConfigDependency,
 } from './settings.ts'
 import { ModuleBase, type Make } from './module-base.ts'
 import { toUpgradeScript, type Upgrade } from './upgrades.ts'
 
-type Runtime = DomainRegistry | ModuleApi | ModuleStatus | Scope.Scope | Socket.WebSocketConstructor
+export type Runtime = DomainRegistry | ModuleApi | ModuleStatus | Scope.Scope | Socket.WebSocketConstructor
 type Definition<S extends Form, R> = {
 	readonly config: ConfigSource<S>
-	readonly make: Make<S['Type'], R | ConfigDependency<S>>
+	readonly make: Make<R | ConfigDependency<S>>
 	readonly upgrades?: readonly Upgrade[]
 	readonly options?: Partial<InstanceBaseOptions>
 }
@@ -34,7 +34,7 @@ export const Module = {
 }
 
 export function toCompanion<S extends Form>(spec: Definition<S, Runtime>) {
-	const config = resolveConfig(spec.config)
+	const { config } = spec
 	class Instance extends InstanceBase {
 		constructor(internal: unknown) {
 			super(internal)
@@ -47,7 +47,7 @@ export function toCompanion<S extends Form>(spec: Definition<S, Runtime>) {
 		readonly #runtime: ManagedRuntime.ManagedRuntime<ModuleApi | ModuleStatus | ModuleBase, never> =
 			ManagedRuntime.make(
 				ModuleBase.layer(config, spec.make, this.#settings).pipe(
-					Layer.provide(Socket.layerWebSocketConstructorGlobal),
+					Layer.provide(webSocketConstructor),
 					Layer.provideMerge(this.#api),
 				),
 			)
@@ -55,16 +55,21 @@ export function toCompanion<S extends Form>(spec: Definition<S, Runtime>) {
 		override handleHttpRequest: InstanceBase['handleHttpRequest']
 		override handleStartStopRecordActions: InstanceBase['handleStartStopRecordActions']
 
-		init(config: JsonObject, first = false, secrets?: JsonObject) {
+		init(config: JsonObject, _isFirstInit = false, secrets?: JsonObject) {
 			return this.#runtime.runPromise(
 				ModuleBase.use(({ http, recording, configure }) => {
 					this.handleHttpRequest = http && ((request) => this.#run(Effect.suspend(() => http(request))))
 					this.handleStartStopRecordActions =
 						recording &&
 						((active) => {
-							this.#runtime.runFork(Effect.scoped(Effect.suspend(() => recording(active))))
+							this.#runtime.runFork(
+								Effect.suspend(() => recording(active)).pipe(
+									Effect.scoped,
+									Effect.catchCause((cause) => Effect.logError('The recording hook failed.', cause)),
+								),
+							)
 						})
-					return configure({ ...config, ...secrets }, first)
+					return configure({ ...config, ...secrets })
 				}),
 			)
 		}

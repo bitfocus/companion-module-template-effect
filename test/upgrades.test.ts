@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { CompanionMigrationAction } from '@companion-module/base'
 import { Effect } from 'effect'
-import { UpgradeScripts } from '../src/module-api/entrypoint.ts'
+import { UpgradeScripts } from '../src/entrypoint.ts'
 import { toUpgradeScript, UpgradeInput, Upgrade } from '../src/module-api/upgrades.ts'
 
 const context = { currentConfig: { target: 3 } }

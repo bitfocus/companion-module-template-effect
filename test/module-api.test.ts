@@ -2,10 +2,10 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Effect, Option, Redacted, Schema, Stream } from 'effect'
 import { testApi } from './api.ts'
-import ModuleInstance from '../src/module-api/entrypoint.ts'
+import ModuleInstance from '../src/entrypoint.ts'
 import { InstanceBase } from '@companion-module/base'
 import { toCompanion } from '../src/module-api/instance.ts'
-import { ConnectionError, Domain, Module, ModuleApi, Field } from '../src/module-api/index.ts'
+import { ConnectionError, Domain, Module, ModuleApi, Field, Status } from '../src/module-api/index.ts'
 
 await test('the schema drives form defaults and secret storage', async (t) => {
 	const Config = Schema.Struct({
@@ -13,7 +13,7 @@ await test('the schema drives form defaults and secret storage', async (t) => {
 		url: Field.text({ label: 'Server' }),
 		enabled: Field.checkbox({ label: 'Enabled' }),
 	})
-	const { Instance } = toCompanion({ config: Effect.succeed(Config), make: Effect.succeed({}) })
+	const { Instance } = toCompanion({ config: Module.configValues(Effect.succeed(Config)), make: Effect.succeed({}) })
 	const saveConfig = t.mock.fn()
 	const instance = new Instance({ _isInstanceContext: true, id: 'one', label: 'example', saveConfig })
 	t.after(() => instance.destroy())
@@ -28,7 +28,8 @@ await test('the schema drives form defaults and secret storage', async (t) => {
 	const program = Effect.gen(function* () {
 		const api = yield* ModuleApi
 		for (const key of Object.getOwnPropertyNames(InstanceBase.prototype)) {
-			if (key !== 'constructor') {
+			// ModuleStatus owns updateStatus.
+			if (key !== 'constructor' && key !== 'updateStatus') {
 				assert.ok(Object.hasOwn(api, key), `Missing command ${key}`)
 			}
 		}
@@ -151,7 +152,7 @@ await test('domains share one registration and conflicting IDs are rejected', as
 	}
 	const audio = domain('Audio', 'audio')
 	const { Instance } = toCompanion({
-		config: Effect.succeed(config),
+		config: Module.configValues(Effect.succeed(config)),
 		make: Domain.mount([audio, domain('Video', 'video')]),
 	})
 	const instance = new Instance(host)
@@ -166,7 +167,7 @@ await test('domains share one registration and conflicting IDs are rejected', as
 		[[{ audio: '1' }], [{ video: '1' }]],
 	)
 	const conflict = toCompanion({
-		config: Effect.succeed(config),
+		config: Module.configValues(Effect.succeed(config)),
 		make: Domain.mount([audio, domain('Video', 'audio')]),
 	})
 	const duplicate = new conflict.Instance(host)
@@ -192,7 +193,7 @@ await test('mounts merge by scope and a rename refreshes only the remaining pres
 				}),
 		})
 	const definition = Module.define({
-		config: Effect.succeed(Schema.Struct({})),
+		config: Module.configValues(Effect.succeed(Schema.Struct({}))),
 		make: Effect.gen(function* () {
 			yield* Domain.mount([controls('local')])
 			yield* Effect.scoped(Domain.mount([controls('temporary')]))
@@ -203,6 +204,7 @@ await test('mounts merge by scope and a rename refreshes only the remaining pres
 		_isInstanceContext: true,
 		id: 'one',
 		label: 'first',
+		updateStatus() {},
 		setActionDefinitions: t.mock.fn(),
 		setVariableDefinitions: t.mock.fn(),
 		setVariableValues: t.mock.fn(),
@@ -238,7 +240,7 @@ await test('mounts merge by scope and a rename refreshes only the remaining pres
 
 await test('native Effect logs preserve severity, annotations, spans and redaction in Companion', async (t) => {
 	const { Instance } = toCompanion({
-		config: Effect.succeed(Schema.Struct({})),
+		config: Module.configValues(Effect.succeed(Schema.Struct({}))),
 		make: Effect.succeed({
 			http: Effect.fn('Test.http')(function* () {
 				yield* Effect.logTrace('trace')
@@ -307,23 +309,33 @@ await test('device updates change the next form, preserve secrets and reject inv
 		})
 	})
 	const saveConfig = t.mock.fn()
+	const ConfigValues = Module.configValues(config)
 	const { Instance } = toCompanion({
-		config,
-		make: (settings) =>
-			Effect.succeed({
-				init: Effect.fn('Test.init')(function* () {
-					const increment = settings.update((current) => ({
-						...current,
-						ports: (current.ports ?? 0) + 1,
-					}))
-					yield* Effect.all([increment, increment], { concurrency: 'unbounded' }).pipe(Effect.orDie)
-					yield* settings.update((current) => ({ ...current })).pipe(Effect.orDie)
-					assert.ok(yield* Effect.isFailure(settings.update((current) => ({ ...current, ports: -1 }))))
-					assert.equal(Option.getOrThrow(yield* settings.get).ports, 2)
-				}),
-			}),
+		config: ConfigValues,
+		make: Effect.gen(function* () {
+			const settings = yield* ConfigValues
+			const increment = settings.update((current) => ({ ...current, ports: (current.ports ?? 0) + 1 }))
+			let discovered = false
+			const discover = Effect.fn('Test.discover')(function* () {
+				if (discovered) {
+					return
+				}
+				discovered = true
+				yield* Effect.all([increment, increment], { concurrency: 'unbounded' }).pipe(Effect.orDie)
+				yield* settings.update((current) => ({ ...current })).pipe(Effect.orDie)
+				assert.ok(yield* Effect.isFailure(settings.update((current) => ({ ...current, ports: -1 }))))
+				assert.equal(Option.getOrThrow(yield* settings.get).ports, 2)
+			})
+			yield* settings.onConfigure(discover)
+		}),
 	})
-	const instance = new Instance({ _isInstanceContext: true, id: 'device', label: 'Device', saveConfig })
+	const instance = new Instance({
+		_isInstanceContext: true,
+		id: 'device',
+		label: 'Device',
+		saveConfig,
+		updateStatus() {},
+	})
 	t.after(() => instance.destroy())
 	const fields = () =>
 		instance.getConfigFields().map((field) => (field.type === 'static-text' ? field.value : field.id))
@@ -357,17 +369,21 @@ await test('the generated port limit applies to the editor, host edits and modul
 		config: ConfigValues,
 		make: Effect.gen(function* () {
 			const settings = yield* ConfigValues
-			return {
-				init: Effect.fn('Test.init')(function* () {
-					yield* settings.update((current) => ({ ...current, ports: 4 })).pipe(Effect.orDie)
-					assert.ok(yield* Effect.isFailure(settings.update((current) => ({ ...current, input: 5 }))))
+			const setPorts = (ports: number) => settings.update((current) => ({ ...current, ports })).pipe(Effect.orDie)
+			let limited = false
+			yield* settings.onConfigure(
+				Option.match({
+					onNone: () => setPorts(64),
+					onSome: Effect.fn('Test.configure')(function* ({ input }) {
+						if (!limited) {
+							limited = true
+							yield* setPorts(4)
+							assert.ok(yield* Effect.isFailure(settings.update((current) => ({ ...current, input: 5 }))))
+						}
+						accepted.push(input)
+					}),
 				}),
-				invalidConfig: settings.update((current) => ({ ...current, ports: 64 })).pipe(Effect.orDie),
-				configure: Effect.fn('Test.configure')(function* () {
-					const current = Option.getOrThrow(yield* settings.get)
-					accepted.push(current.input)
-				}),
-			}
+			)
 		}),
 	})
 	const saveConfig = t.mock.fn()
@@ -377,6 +393,7 @@ await test('the generated port limit applies to the editor, host edits and modul
 	const second = new Instance({ ...host, id: 'two' })
 	t.after(() => first.destroy())
 	t.after(() => second.destroy())
+	const statuses = () => updateStatus.mock.calls.map((call): unknown => call.arguments[0])
 	const limit = (instance: InstanceType<typeof Instance>) => {
 		const field = instance.getConfigFields()[0]
 		assert.ok(field.type === 'number')
@@ -393,13 +410,13 @@ await test('the generated port limit applies to the editor, host edits and modul
 	await first.configUpdated({ input: 4 })
 	await first.configUpdated({ input: 5 })
 	assert.deepEqual(accepted, [1, 4])
-	assert.equal(updateStatus.mock.callCount(), 1)
+	assert.deepEqual(statuses(), [Status.Ok, Status.BadConfig])
 	// A failed edit must not reset the device limit on the next attempt.
 	assert.equal(limit(first), 4)
 	await first.configUpdated({ input: 5 })
 	await first.configUpdated({ input: 3 })
 	assert.deepEqual(accepted, [1, 4, 3])
-	assert.equal(updateStatus.mock.callCount(), 2)
+	assert.deepEqual(statuses(), [Status.Ok, Status.BadConfig, Status.Ok])
 	assert.equal(saveConfig.mock.callCount(), 1)
 })
 
@@ -429,11 +446,15 @@ await test('reactions run after registration, report failures independently and 
 				feedbacks: {},
 			}),
 	})
-	const { Instance } = toCompanion({ config: Effect.succeed(Schema.Struct({})), make: Domain.mount([domain]) })
+	const { Instance } = toCompanion({
+		config: Module.configValues(Effect.succeed(Schema.Struct({}))),
+		make: Domain.mount([domain]),
+	})
 	const instance = new Instance({
 		_isInstanceContext: true,
 		id: 'one',
 		label: 'test',
+		updateStatus() {},
 		setActionDefinitions() {},
 		setFeedbackDefinitions() {},
 		setVariableDefinitions() {},

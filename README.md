@@ -1,5 +1,13 @@
 # Companion Effect module template
 
+> [!WARNING]
+>
+> ## 🚧 Work In Progress
+>
+> **This template is not ready for production modules.** The API is still changing. Modules you have already created do not get later changes or fixes, so you would have to port them by hand.
+>
+> The shared code in `src/module-api` should become a package, so modules can receive fixes. Until then, every module has its own copy.
+
 Build a Bitfocus Companion module with TypeScript and Effect 4. Each domain keeps its actions, feedbacks, variables and presets in one file. The included **Effect Counter** runs offline and can connect to a WebSocket server for live updates and source discovery.
 
 ## Run the example
@@ -29,33 +37,37 @@ Use `style` for a boolean feedback and `value` for a result schema such as `Sche
 
 ## Choose when controls are available
 
-Companion runs `make` in [src/main.ts](src/main.ts) once per module instance. Mount persistent domains directly. Then open the connection and list the controls that need a live device in `whileConnected`. Each connection gets a fresh set of those controls.
+Companion runs `make` in [src/main.ts](src/main.ts) once per module instance.
 
 ```ts
-export const make = Effect.gen(function* () {
-	const settings = yield* ConfigValues
-	const device = yield* Device
-
-	yield* Domain.mount([sources, counter])
-
-	yield* Connection.webSocket({
-		client: device,
-		url: settings.select(({ url }) => url),
-		whileConnected: Domain.mount([discovery, activity]),
-	})
-}).pipe(Effect.provideServiceEffect(Device, Device.make))
+export const make = Effect.all(
+	[
+		// Always available, so buttons can be edited while the device is offline.
+		Domain.mount([counter, sources, discovery]),
+		Connection.webSocket({
+			client: Device,
+			connectTo: ConfigValues.select(({ url }) => url),
+			// Belongs to one connection. Starts again on each reconnect.
+			whileConnected: Effect.andThen(saveInventory, Domain.mount([activity])),
+		}),
+	],
+	{ discard: true },
+).pipe(Device.provide)
 
 export default Module.define({ config: ConfigValues, upgrades, make })
 ```
 
-| Domain                                     | What happens on reconnect                                                                         |
+**Mount controls directly by default.** They stay registered while the device is offline, so people can still set up and edit their buttons. A command sent offline logs that the device is disconnected.
+
+Use `whileConnected` for work and values that belong to one connection. It runs again on each reconnect, and everything it started stops on disconnect. No messages are delivered until it returns, so start anything that keeps running with `Effect.forkScoped`, or put it in a domain’s `reactions`. Controls mounted there disappear with the connection, so use it for controls only when they mean nothing without one.
+
+| Part                                       | What happens on reconnect                                                                         |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------- |
 | [Counter](src/domains/counter.ts)          | Keeps its total. Local buttons work during an outage.                                             |
 | [Sources](src/domains/sources.ts)          | Keeps the last inventory for the configured URL. Renaming a source preserves its selection by ID. |
-| [Source discovery](src/domains/sources.ts) | **Request sources** is available as soon as the socket opens, even before the first inventory.    |
+| [Source discovery](src/domains/sources.ts) | **Request sources** is always available.                                                          |
+| [Save inventory](src/domains/sources.ts)   | Starts again, tied to the new connection’s address.                                               |
 | [Activity](src/domains/activity.ts)        | Clears its values and removes its controls on disconnect. Starts at zero on each new connection.  |
-
-If every control needs a live device, mount all domains in `whileConnected`. Setup runs before the first message is processed, so use a domain reaction for ongoing work.
 
 ## Build your module
 
@@ -63,64 +75,113 @@ If every control needs a live device, mount all domains in `whileConnected`. Set
 
 [BaseConfig](src/config.ts) is a synchronous Effect that builds the form schema. Use [Field](src/module-api/fields.ts) to define each editor and its decoded type together. Read previous values with `Module.currentConfig` when the form depends on device discovery.
 
-Derive the live service once with `export const ConfigValues = Module.configValues(BaseConfig)`. Register it as `config: ConfigValues` in `Module.define`. Each module instance gets its own settings. Read them with `const settings = yield* ConfigValues` in a service or domain.
+Derive the live service once with `export const ConfigValues = Module.configValues(BaseConfig)`. Register it as `config: ConfigValues` in `Module.define`. Each module instance gets its own settings.
 
 ```ts
-const target = settings.select(({ target }) => target)
+uses: { target: ConfigValues.select(({ target }) => target) },
 ```
 
-- Select only the values you need. A selection is read-only.
-- Read the current value with `yield* target.get`. It returns `Option.none()` until the settings are valid.
+- Select only the values you need. A selection is read-only. In a domain, list it in `uses`.
+- `target.get` reads the current value. It is `Option.none()` until the settings are valid.
 - Subscribe to `target.changes` for the current value and later changes to it. Edits to other settings are skipped.
-- Save stable discovery data with `settings.update` and `Field.stored`. Use `Field.secret` for credentials.
+- To save discovery data, use the whole `ConfigValues` service with `settings.update`, and `Field.stored` for the field. Use `Field.secret` for credentials.
 
 ### Connect to a device
 
 Companion’s SDK handles IPC with the host. Everything below is about the external device.
 
 1. Describe the messages in [src/device.ts](src/device.ts). `Rpc.Service` turns an incoming and an outgoing schema into a service.
-2. Open the connection in [src/main.ts](src/main.ts) with `Connection.webSocket`. Pass the device as `client` and select its `url` from the settings. Saving an unchanged URL keeps a healthy socket open. Clearing the URL selects offline mode.
-3. Get the device in any domain with `const device = yield* Device`.
+2. Add `Device.provide` to `make`, so the device lives as long as the module.
+3. Open the connection with `Connection.webSocket` or `Connection.tcp`. Select everything it depends on in `connectTo`, including credentials. A change to any of it reconnects, including one the module saves itself. `Option.none()` means offline.
+4. Add `uses: { device: Device }` to a domain. Its handlers then receive `device`.
 
 ```ts
 device.receive(Increment) // a Stream of one kind of message
 device.send({ command: 'requestSources' }) // an Effect
+device.request({ command: 'status', id }, { reply: Status, matching: (reply) => reply.id === id })
 ```
 
-- Subscriptions survive reconnects. Invalid messages are logged and skipped.
+- Subscriptions survive reconnects. Invalid messages are skipped. The first 20 different reasons are logged once per connection, and the rest at debug level.
 - Commands are sent in order. Offline commands fail with `ConnectionError`. Pending commands are never replayed on a new connection.
-- A domain inside `whileConnected` can read `yield* CurrentConnection` to see which URL it belongs to. Mounting that domain anywhere else is a type error.
-- For another text protocol, implement `Transport` and pass `device.session(transport)` to `Connection.mount`. Select every setting the session depends on, including credentials. A change to any of them reconnects.
+- A request fails after 5 seconds without a reply. Change that with `timeout`. Without `matching`, requests run one at a time and take the first reply of that kind. After a timeout or a cancelled request, the next one waits up to the same time again for the late reply, so the two are not mixed up. Prefer an ID when the device supports it.
+- Handle messages quickly, because a slow subscriber slows the device down for everybody. One that is stuck for a second logs a warning and loses its oldest messages, so the others can continue.
+- Work inside `whileConnected` can use `CurrentConnection` to see which address it belongs to. Using it anywhere else is a type error.
 
-The [supervisor](src/module-api/connection.ts) retries transient failures with exponential backoff and jitter. Authentication and configuration failures wait for settings to be reapplied. Native Effect logs go to Companion.
+#### Log in
+
+Put a login in `handshake`. Until it succeeds, the device is offline to every domain. Messages that arrive meanwhile are delivered once `whileConnected` has run.
+
+```ts
+Connection.webSocket({
+	client: Device,
+	connectTo: ConfigValues.select(({ url, password }) => Option.map(url, (url) => ({ url, password }))),
+	handshake: (session, { password }) =>
+		session.request({ password: Redacted.value(password) }, { reply: LoginResult }).pipe(
+			Effect.filterOrFail(
+				({ ok }) => ok,
+				() => new ConnectionError({ kind: 'authentication', message: 'Wrong password' }),
+			),
+		),
+})
+```
+
+Use `session.next(schema)` to wait for something the device sends first. The login may take 10 seconds. Set `handshakeTimeout` when somebody has to confirm on the device. For a login in the HTTP request, add `headers` to the `connectTo` value.
+
+If the login itself saves a new token, read the token with `settings.get` inside `handshake` instead of selecting it. Selecting it would reconnect after every login.
+
+#### Use TCP or plain text
+
+`Connection.tcp` connects to `{ host, port }` and splits messages at a line feed. Set `delimiter` for anything else. Add `format: 'text'` when messages are not JSON. Each schema then decodes from and encodes to a string.
+
+```ts
+export class Amplifier extends Rpc.Service<Amplifier>()('example/Amplifier', {
+	format: 'text',
+	incoming: Volume,
+	outgoing: Schema.String,
+	heartbeat: { every: Duration.seconds(10), command: 'PING' },
+}) {}
+```
+
+For another transport, implement `Transport` and pass `device.session(transport)` to `Connection.mount`.
+
+#### Lost connections
+
+- Transient failures are retried with exponential backoff and jitter by the [supervisor](src/module-api/connection.ts).
+- A failed login, or an address that cannot be valid, waits until the settings are saved again. An address nobody answers is retried.
+- HTTP status 401 and 403 and close codes 1008, 4401 and 4403 count as a failed login. HTTP status 400, 404 and 426 and close codes 1002 and 1003 count as wrong settings.
+- WebSockets are pinged every 15 seconds, so a device that vanished is noticed. For TCP, add a `heartbeat` command that the device answers.
+- For a `wss://` device with its own certificate, set `allowSelfSigned: true` in the `connectTo` value. This accepts any certificate, so offer it as a setting.
+
+Native Effect logs go to Companion.
 
 ### Report a status
 
 Create a [ModuleStatus](src/module-api/module-status.ts) in a domain or service, then set and clear it as the condition changes.
 
 ```ts
-handlers: Effect.fn('Inputs.handlers')(function* () {
-	const lowSignal = yield* ModuleStatus.create(Status.UnknownWarning)
-
-	yield* lowSignal.set('Input 3 has no signal')
-	yield* lowSignal.clear
-	// ...
-})
+uses: { lowSignal: ModuleStatus.create(Status.UnknownWarning) },
+handlers: ({ lowSignal }) => ({
+	actions: {
+		warn: () => lowSignal.set('Input 3 has no signal'),
+		dismiss: () => lowSignal.clear,
+	},
+	feedbacks: {},
+}),
 ```
 
 - It clears itself when the scope that created it closes. In a `whileConnected` domain, that is on disconnect.
 - Each one is independent. Companion shows the most severe status that is currently set.
-- For something that moves between statuses, use `yield* ModuleStatus.track` and `set(status, message)`.
+- For something that moves between statuses, use `ModuleStatus.track` and call `set(status, message)`.
 
 ### Add a domain
 
-Start with [the counter](src/domains/counter.ts). Use `Domain.define` for the schemas and implement the behavior in `handlers`. Action and feedback inputs are inferred from their option schemas.
+Start with [the counter](src/domains/counter.ts). Use `Domain.define` for the schemas, list services and state in `uses`, and implement the behavior in `handlers`. Action and feedback inputs are inferred from their option schemas.
 
 - Use `reactions` to publish initial values or follow a stream. Reactions start after registration and stop when the scope closes.
 - Use `publish` for a typed variable snapshot and `api.checkFeedbacks` for affected feedbacks. Only changed variable definitions and values reach Companion.
-- Use `Domain.dynamic` when discovery changes the available controls. Keep long-lived state outside the builder and handle frequent value updates in reactions.
+- Use `Domain.dynamic` when discovery changes the available controls. An action that is already running finishes, even if its controls are rebuilt meanwhile. It can no longer publish variables then, so keep what it changes outside the builder. Keep long-lived state outside the builder and handle frequent value updates in reactions.
 
-Import the [public API](src/module-api/index.ts) in module code. The adapter handles SDK callbacks, cancellation and JSON conversion.
+Import the [public API](src/module-api/index.ts) in module code. The adapter handles SDK callbacks, cancellation and JSON conversion. To answer HTTP requests or record actions, return `{ http, recording }` from `make`.
 
 ## Check and package
 

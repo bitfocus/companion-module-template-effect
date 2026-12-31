@@ -4,11 +4,12 @@ import type {
 	CompanionPresetDefinitions,
 	CompanionFeedbackButtonStyleResult,
 } from '@companion-module/base'
-import { Effect, Fiber, Predicate, Record, Schema, type Scope } from 'effect'
+import { Cause, Effect, Exit, Fiber, Option, Predicate, Record, Schema, type Scope } from 'effect'
 import type { ModuleStatus } from './module-status.ts'
 import { type Form, actionFields, feedbackFields } from './fields.ts'
 import type { ActionContext } from './callbacks.ts'
 import {
+	CallbackScope,
 	DomainRegistry,
 	dynamic,
 	type Domain as DomainEffect,
@@ -49,9 +50,19 @@ type Programs<A extends Endpoints, F extends Feedbacks> = {
 	}
 }
 
+type Uses = Record<string, Effect.Effect<unknown, never, unknown>>
+type Used<U extends Uses> = { readonly [K in keyof U]: Effect.Success<U[K]> }
+
+function resolve<U extends Uses>(uses?: U): Effect.Effect<Used<U>, never, Effect.Services<U[keyof U]>>
+function resolve(uses: Uses = {}) {
+	// oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- The signature above names the services.
+	return Effect.all(uses)
+}
+
 function bind<T extends Endpoints, B, E extends { options: unknown }, R>(
 	api: ModuleApi['Service'],
 	lifetime: Scope.Scope,
+	callbacks: Scope.Scope,
 	endpoints: T,
 	handlers: Handlers<T, B, E, R>,
 ) {
@@ -77,11 +88,24 @@ function bind<T extends Endpoints, B, E extends { options: unknown }, R>(
 						),
 					),
 				)
-				// A callback belongs to both the SDK request and this particular domain generation.
+				// A callback belongs to both the SDK request and the mounted domain.
 				return Effect.uninterruptibleMask((restore) =>
-					Effect.forkIn(restore(run), lifetime, { startImmediately: true }).pipe(
+					Effect.forkIn(restore(run), callbacks, { startImmediately: true }).pipe(
 						Effect.flatMap((fiber) =>
-							restore(Fiber.join(fiber)).pipe(Effect.onInterrupt(() => Fiber.interrupt(fiber))),
+							restore(Fiber.await(fiber)).pipe(
+								Effect.onInterrupt(() => Fiber.interrupt(fiber)),
+								Effect.flatMap((exit) => {
+									const retired =
+										Exit.isFailure(exit) &&
+										Cause.hasInterruptsOnly(exit.cause) &&
+										Predicate.isTagged(callbacks.state, 'Closed')
+									return retired
+										? Effect.logWarning(
+												'The connection or module closed, so this stopped before it finished.',
+											).pipe(Effect.annotateLogs({ endpoint: key }), Effect.as(fallback))
+										: exit
+								}),
+							),
 						),
 					),
 				)
@@ -97,6 +121,7 @@ export const Domain = {
 		V extends Form,
 		A extends Endpoints,
 		F extends Feedbacks,
+		const U extends Uses = {},
 		R = never,
 	>(contract: {
 		name: string
@@ -104,33 +129,44 @@ export const Domain = {
 		actions: A
 		feedbacks: F
 		presets?: (variable: (key: keyof V['fields'] & string) => string) => Record<string, Button<A, F>>
-		handlers: (context: {
-			readonly api: ModuleApi['Service']
-			readonly publish: (values: V['Type']) => Effect.Effect<void>
-		}) => Effect.Effect<Programs<A, F>, never, R>
+		// Services and state the handlers need. Each is read or created once, and passed to handlers by name.
+		uses?: U
+		handlers: (
+			context: {
+				readonly api: ModuleApi['Service']
+				readonly publish: (values: V['Type']) => Effect.Effect<void>
+			} & Used<U>,
+		) => Programs<A, F> | Effect.Effect<Programs<A, F>, never, R>
 	}) {
 		const lifetime = yield* Effect.scope
+		const callbacks = Option.getOrElse(yield* CallbackScope, () => lifetime)
 		const api = yield* ModuleApi
 		const encode = api.json.object(contract.variables)
 		const publish = (values: V['Type']) =>
 			encode(values).pipe(
 				Effect.matchEffect({
 					onFailure: (error) => Effect.logError(error.message),
-					onSuccess: (encoded) => api.setVariableValues(encoded),
+					// An action can outlive its controls. The rebuilt ones own these variables now.
+					onSuccess: (encoded) =>
+						Predicate.isTagged(lifetime.state, 'Closed') ? Effect.void : api.setVariableValues(encoded),
 				}),
 			)
-		const handlers = yield* contract.handlers({ api, publish })
+		const used = yield* resolve(contract.uses)
+		const programs = contract.handlers({ ...used, api, publish })
+		const handlers = Effect.isEffect(programs) ? yield* programs : programs
 		const actionOptions = Record.map(contract.actions, ({ options }) => api.json.object(options))
 		const feedbackOptions = Record.map(contract.feedbacks, ({ options }) => api.json.object(options))
 		const action = bind<A, void, CompanionActionEvent, ActionContext>(
 			api,
 			lifetime,
+			callbacks,
 			contract.actions,
 			handlers.actions,
 		)
 		const feedback = bind<F, unknown, CompanionFeedbackInfo, never>(
 			api,
 			lifetime,
+			callbacks,
 			contract.feedbacks,
 			handlers.feedbacks,
 		)

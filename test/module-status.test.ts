@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Effect, Fiber, Option, Stream } from 'effect'
-import { ModuleApi, ModuleStatus, Status } from '../src/module-api/index.ts'
+import { ModuleStatus, Status } from '../src/module-api/index.ts'
 import { testApi } from './api.ts'
 
 await test('status changes include the current report and suppress masked or identical updates', async () => {
@@ -9,12 +9,11 @@ await test('status changes include the current report and suppress masked or ide
 	const api = testApi({}, { updateStatus: (status, message) => calls.push([status, message]) })
 	const program = Effect.gen(function* () {
 		const status = yield* ModuleStatus
-		const module = yield* ModuleApi
 		const a = yield* ModuleStatus.create(Status.UnknownWarning)
 		const b = yield* ModuleStatus.create(Status.UnknownWarning)
 		yield* a.clear
 		assert.ok(Option.isNone(yield* status.get))
-		yield* module.updateStatus(Status.Ok)
+		yield* status.ready
 		const reports = yield* status.changes.pipe(
 			Stream.take(5),
 			Stream.runCollect,
@@ -24,7 +23,7 @@ await test('status changes include the current report and suppress masked or ide
 		yield* b.set('Waiting')
 		yield* a.set('Retrying')
 		yield* b.set('Waiting')
-		yield* module.updateStatus(Status.Ok)
+		yield* status.ready
 		yield* a.clear
 		yield* b.clear
 		assert.deepEqual(yield* status.get, Option.some({ status: Status.Ok }))

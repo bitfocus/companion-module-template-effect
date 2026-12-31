@@ -1,5 +1,5 @@
-import definition from '../main.ts'
-import { toCompanion } from './instance.ts'
+import definition from './main.ts'
+import { toCompanion } from './module-api/index.ts'
 
 const app = toCompanion(definition)
 export const UpgradeScripts = app.UpgradeScripts

@@ -4,7 +4,7 @@ import type {
 	SomeCompanionActionInputField,
 	SomeCompanionFeedbackInputField,
 } from '@companion-module/base'
-import { Effect, Schema, Struct } from 'effect'
+import { Effect, Schema, SchemaIssue, Struct } from 'effect'
 
 type Kind = CompanionInputFieldBase['type']
 type Input = (SomeCompanionConfigField | SomeCompanionActionInputField | SomeCompanionFeedbackInputField) & {
@@ -191,6 +191,20 @@ export function configFields(schema: Form): SomeCompanionConfigField[] {
 			throw new Error(`"${field.id}" is only supported in action options.`)
 		}
 		return field
+	})
+}
+
+const formatIssues = SchemaIssue.makeFormatterStandardSchemaV1()
+
+// Built-in issue messages name the rule and never the rejected value, so secrets stay private.
+// These reach the log. Keep the value out of the message of a custom check too.
+export function describeIssues(schema: Form, { issue }: Schema.SchemaError) {
+	return formatIssues(issue).issues.map(({ path, message }) => {
+		const id = path?.[0]
+		if (typeof id !== 'string' || !Object.hasOwn(schema.fields, id)) {
+			return { id: undefined, label: 'Settings', message }
+		}
+		return { id, label: fieldEditor(schema.fields[id])?.(id).label ?? id, message }
 	})
 }
 

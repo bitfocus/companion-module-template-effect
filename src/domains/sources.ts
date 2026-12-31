@@ -1,27 +1,21 @@
 import { Effect, Option, Record, Ref, Schema, Stream } from 'effect'
 import { ConfigValues, Discovery, sourceChoices, type Source } from '../config.ts'
 import { Device } from '../device.ts'
-import { CurrentConnection, Domain, Field } from '../module-api/index.ts'
+import { CurrentConnection, Domain, Field, action, feedback, variables } from '../module-api/index.ts'
 
 // Always available. Pressing it offline logs that the device is disconnected.
-export const discovery = Domain.define({
+export const discovery = Domain.define({ device: Device }, ({ device }) => ({
 	name: 'Source discovery',
-	variables: Schema.Struct({}),
-	actions: { requestSources: { name: 'Request sources', options: Schema.Struct({}) } },
-	feedbacks: {},
-	presets: () => ({
-		requestSources: {
+	actions: {
+		requestSources: action({
 			name: 'Request sources',
-			text: 'Request\nsources',
-			press: { id: 'requestSources', options: {} },
-		},
-	}),
-	uses: { device: Device },
-	handlers: ({ device }) => ({
-		actions: { requestSources: () => device.send({ command: 'requestSources' }) },
-		feedbacks: {},
-	}),
-})
+			run: () => device.send({ command: 'requestSources' }),
+		}),
+	},
+	presets: {
+		requestSources: { name: 'Request sources', text: 'Request\nsources', press: { id: 'requestSources' } },
+	},
+}))
 
 // Runs once per connection, because an inventory belongs to the address that sent it.
 // The settings can move to another URL while a message from this session is still in flight.
@@ -49,50 +43,49 @@ function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<So
 	const options = Schema.Struct({
 		source: Field.dropdown({ label: 'Source', choices, default: choices[0].id }),
 	})
-	return Domain.define({
-		name: 'Sources',
-		variables: Schema.Struct(
-			Record.set(labels, 'selectedSource', Schema.String.annotate({ title: 'Selected source' })),
-		),
-		actions: { selectSource: { name: 'Select source', options } },
-		feedbacks: { sourceSelected: { name: 'Source selected', options, style: { bgcolor: 0x2657ad } } },
-		presets: (variable) =>
-			Record.fromIterableWith(choices, (source) => [
+	const Labels = Schema.Struct(
+		Record.set(labels, 'selectedSource', Schema.String.annotate({ title: 'Selected source' })),
+	)
+	return Domain.define({ state: variables(Labels) }, ({ state, refresh }) => {
+		const show = Effect.gen(function* () {
+			const current = yield* Ref.get(selected)
+			const active = choices.find(({ id }) => Option.contains(current, id))
+			yield* state.publish({
+				selectedSource: active?.label ?? '',
+				...Record.map(byVariable, ({ label }) => label),
+			})
+			yield* refresh('sourceSelected')
+		})
+		const select = Effect.fn('Sources.select')(function* ({ source }: typeof options.Type) {
+			if (!Option.contains(yield* Ref.get(selected), source)) {
+				yield* Ref.set(selected, Option.some(source))
+				yield* show
+			}
+		}, Effect.uninterruptible)
+
+		return {
+			name: 'Sources',
+			variables: state,
+			actions: { selectSource: action({ name: 'Select source', options, run: select }) },
+			feedbacks: {
+				sourceSelected: feedback({
+					name: 'Source selected',
+					options,
+					style: { bgcolor: 0x2657ad },
+					when: ({ source }) => Ref.get(selected).pipe(Effect.map(Option.contains(source))),
+				}),
+			},
+			presets: Record.fromIterableWith(choices, (source) => [
 				`select_${source.id}`,
 				{
 					name: source.label,
-					text: variable(sourceKey(source)),
+					text: state.text(sourceKey(source)),
 					press: { id: 'selectSource' as const, options: { source: source.id } },
 					when: { id: 'sourceSelected' as const, options: { source: source.id } },
 				},
 			]),
-		handlers: ({ api, publish }) => {
-			const refresh = Effect.gen(function* () {
-				const current = yield* Ref.get(selected)
-				const active = choices.find(({ id }) => Option.contains(current, id))
-				yield* publish({
-					selectedSource: active?.label ?? '',
-					...Record.map(byVariable, ({ label }) => label),
-				})
-				yield* api.checkFeedbacks('sourceSelected')
-			})
-			const select = Effect.fn('Sources.select')(function* ({ source }: typeof options.Type) {
-				const active = choices.find(({ id }) => id === source)
-				if (!active || Option.contains(yield* Ref.get(selected), source)) {
-					return
-				}
-				yield* Ref.set(selected, Option.some(source))
-				yield* api.setVariableValues({ selectedSource: active.label })
-				yield* api.checkFeedbacks('sourceSelected')
-			}, Effect.uninterruptible)
-			return {
-				reactions: [refresh],
-				actions: { selectSource: select },
-				feedbacks: {
-					sourceSelected: ({ source }) => Ref.get(selected).pipe(Effect.map(Option.contains(source))),
-				},
-			}
-		},
+			reactions: [show],
+		}
 	})
 }
 

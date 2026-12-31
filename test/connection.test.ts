@@ -20,6 +20,7 @@ import {
 	Rpc,
 	webSocketTransport,
 	type Session,
+	action,
 } from '../src/module-api/index.ts'
 import { makeSupervisor, supervise } from '../src/module-api/connection.ts'
 import { testApi, withDomains } from './api.ts'
@@ -621,31 +622,24 @@ await test('a discovery-only module can wait for its first inventory and retire 
 	const published: string[][] = []
 	const device = Domain.dynamic(SubscriptionRef.changes(inventory), (names) =>
 		names.map((name) =>
-			Domain.define({
+			Domain.define({}, () => ({
 				name,
-				variables: Schema.Struct({}),
-				actions: { [name]: { name, options: Schema.Struct({}) } },
-				feedbacks: {},
-				handlers: () =>
-					Effect.succeed({
-						actions: { [name]: () => Effect.void },
-						feedbacks: {},
-						reactions: [
-							SubscriptionRef.changes(levels).pipe(
-								Stream.runForEach((level) =>
-									Effect.sync(() => {
-										applied.push(`${name}=${level}`)
-									}),
-								),
-								Effect.ensuring(
-									Effect.sync(() => {
-										closed.push(name)
-									}),
-								),
-							),
-						],
-					}),
-			}),
+				actions: { [name]: action({ name, run: () => Effect.void }) },
+				reactions: [
+					SubscriptionRef.changes(levels).pipe(
+						Stream.runForEach((level) =>
+							Effect.sync(() => {
+								applied.push(`${name}=${level}`)
+							}),
+						),
+						Effect.ensuring(
+							Effect.sync(() => {
+								closed.push(name)
+							}),
+						),
+					),
+				],
+			})),
 		),
 	)
 	const api = testApi({
@@ -896,27 +890,23 @@ await test('a session can mount only dynamic controls and disconnect cancels act
 		const inventory = yield* SubscriptionRef.make('input')
 		let cancelled = 0
 		const device = Domain.dynamic(SubscriptionRef.changes(inventory), (name) =>
-			Domain.define({
+			Domain.define({}, () => ({
 				name,
-				variables: Schema.Struct({}),
-				actions: { [name]: { name, options: Schema.Struct({}) } },
-				feedbacks: {},
-				handlers: () =>
-					Effect.succeed({
-						actions: {
-							[name]: () =>
-								Deferred.succeed(started, undefined).pipe(
-									Effect.andThen(Effect.never),
-									Effect.onInterrupt(() =>
-										Effect.sync(() => {
-											cancelled++
-										}),
-									),
+				actions: {
+					[name]: action({
+						name,
+						run: () =>
+							Deferred.succeed(started, undefined).pipe(
+								Effect.andThen(Effect.never),
+								Effect.onInterrupt(() =>
+									Effect.sync(() => {
+										cancelled++
+									}),
 								),
-						},
-						feedbacks: {},
+							),
 					}),
-			}),
+				},
+			})),
 		)
 		const connection = yield* makeSupervisor({ whileConnected: Domain.mount([device]) })
 		const session = Option.some({ key: 'device', open: Effect.succeed({ listen: Effect.never }) })
@@ -962,13 +952,7 @@ await test('slow discovery leaves other domains free to publish and merges with 
 		setVariableDefinitions: () => Effect.void,
 	})
 	const control = (name: string) =>
-		Domain.define({
-			name,
-			variables: Schema.Struct({}),
-			actions: { [name]: { name, options: Schema.Struct({}) } },
-			feedbacks: {},
-			handlers: () => Effect.succeed({ actions: { [name]: () => Effect.void }, feedbacks: {} }),
-		})
+		Domain.define({}, () => ({ name, actions: { [name]: action({ name, run: () => Effect.void }) } }))
 	const program = Effect.gen(function* () {
 		const ready = yield* Deferred.make<void>()
 		const inventory = yield* SubscriptionRef.make('a')

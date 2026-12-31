@@ -35,7 +35,7 @@ export interface Installed {
 }
 type Build<R> = Effect.Effect<Installed, never, ModuleApi | ModuleStatus | Scope.Scope | R>
 type BuildSnapshot<R> = Effect.Effect<readonly Installed[], never, ModuleApi | ModuleStatus | Scope.Scope | R>
-interface Dynamic<R> {
+export interface Dynamic<R> {
 	readonly changes: Stream.Stream<BuildSnapshot<R>, never, R>
 }
 export type Domain<R = never> = Effect.Effect<Installed | Dynamic<R>, never, ModuleApi | ModuleStatus | Scope.Scope | R>

@@ -23,17 +23,17 @@ Set **Manual source count** to 4 to try the source selector offline. The [module
 
 ## How a button works
 
-Open [the counter domain](src/domains/counter.ts) and follow **Count up** from its preset to its handlers.
+Open [the counter domain](src/domains/counter.ts) and follow **Count up** from its preset to its action.
 
 | Part             | What the example does                                                                                                                |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | Preset           | **Count up** binds `press` to `add` with an amount of 1 and `when` to `atTarget`.                                                    |
 | Action           | **Add to count** validates the amount, updates the count and publishes the new state.                                                |
-| Variables        | `variable('count')` and `variable('target')` put live values in the button text, using the connection label.                         |
+| Variables        | `state.text('count')` and `state.text('target')` put live values in the button text, using the connection label.                     |
 | Boolean feedback | **Count has reached the target** turns the button green at or above the target.                                                      |
 | Value feedback   | **Amount left to reach the target** returns a number. With a target of 3, pressing the button takes it from 3 to 2, 1 and finally 0. |
 
-Use `style` for a boolean feedback and `value` for a result schema such as `Schema.Int`. Only boolean feedbacks can drive a preset’s `when`. The [sources domain](src/domains/sources.ts) shows how to generate one preset per device input and keep its text current after a rename.
+`feedback` changes the look of a button while its `when` is true. `value` returns a result that matches a schema such as `Schema.Int`. Only a `feedback` can drive a preset’s `when`. The [sources domain](src/domains/sources.ts) shows how to generate one preset per device input and keep its text current after a rename.
 
 ## Choose when controls are available
 
@@ -78,10 +78,10 @@ Use `whileConnected` for work and values that belong to one connection. It runs 
 Derive the live service once with `export const ConfigValues = Module.configValues(BaseConfig)`. Register it as `config: ConfigValues` in `Module.define`. Each module instance gets its own settings.
 
 ```ts
-uses: { target: ConfigValues.select(({ target }) => target) },
+Domain.define({ target: ConfigValues.select(({ target }) => target) }, ({ target }) => ({ … }))
 ```
 
-- Select only the values you need. A selection is read-only. In a domain, list it in `uses`.
+- Select only the values you need. A selection is read-only.
 - `target.get` reads the current value. It is `Option.none()` until the settings are valid.
 - Subscribe to `target.changes` for the current value and later changes to it. Edits to other settings are skipped.
 - To save discovery data, use the whole `ConfigValues` service with `settings.update`, and `Field.stored` for the field. Use `Field.secret` for credentials.
@@ -93,7 +93,7 @@ Companion’s SDK handles IPC with the host. Everything below is about the exter
 1. Describe the messages in [src/device.ts](src/device.ts). `Rpc.Service` turns an incoming and an outgoing schema into a service.
 2. Add `Device.provide` to `make`, so the device lives as long as the module.
 3. Open the connection with `Connection.webSocket` or `Connection.tcp`. Select everything it depends on in `connectTo`, including credentials. A change to any of it reconnects, including one the module saves itself. `Option.none()` means offline.
-4. Add `uses: { device: Device }` to a domain. Its handlers then receive `device`.
+4. List `device: Device` in the first argument of a domain. Its function then receives `device`.
 
 ```ts
 device.receive(Increment) // a Stream of one kind of message
@@ -159,14 +159,13 @@ Native Effect logs go to Companion.
 Create a [ModuleStatus](src/module-api/module-status.ts) in a domain or service, then set and clear it as the condition changes.
 
 ```ts
-uses: { lowSignal: ModuleStatus.create(Status.UnknownWarning) },
-handlers: ({ lowSignal }) => ({
+export const signal = Domain.define({ lowSignal: ModuleStatus.create(Status.UnknownWarning) }, ({ lowSignal }) => ({
+	name: 'Signal',
 	actions: {
-		warn: () => lowSignal.set('Input 3 has no signal'),
-		dismiss: () => lowSignal.clear,
+		warn: action({ name: 'Report low signal', run: () => lowSignal.set('Input 3 has no signal') }),
+		dismiss: action({ name: 'Dismiss warning', run: () => lowSignal.clear }),
 	},
-	feedbacks: {},
-}),
+}))
 ```
 
 - It clears itself when the scope that created it closes. In a `whileConnected` domain, that is on disconnect.
@@ -175,13 +174,61 @@ handlers: ({ lowSignal }) => ({
 
 ### Add a domain
 
-Start with [the counter](src/domains/counter.ts). Use `Domain.define` for the schemas, list services and state in `uses`, and implement the behavior in `handlers`. Action and feedback inputs are inferred from their option schemas.
+A domain is an Effect that returns its controls. The first argument lists the services and state it uses. The second is a function that receives them by name.
 
-- Use `reactions` to publish initial values or follow a stream. Reactions start after registration and stop when the scope closes.
-- Use `publish` for a typed variable snapshot and `api.checkFeedbacks` for affected feedbacks. Only changed variable definitions and values reach Companion.
-- Use `Domain.dynamic` when discovery changes the available controls. An action that is already running finishes, even if its controls are rebuilt meanwhile. It can no longer publish variables then, so keep what it changes outside the builder. Keep long-lived state outside the builder and handle frequent value updates in reactions.
+```ts
+const State = Schema.Struct({ level: Schema.Int.annotate({ title: 'Light level' }) })
 
-Import the [public API](src/module-api/index.ts) in module code. The adapter handles SDK callbacks, cancellation and JSON conversion. To answer HTTP requests or record actions, return `{ http, recording }` from `make`.
+export const lamp = Domain.define({ state: variables(State), device: Device }, ({ state, device, refresh }) => ({
+	name: 'Lamp',
+	variables: state,
+	actions: {
+		off: action({
+			name: 'Turn off',
+			run: () => Effect.all([state.publish({ level: 0 }), refresh('lit')], { discard: true }),
+		}),
+		sources: action({ name: 'Request sources', run: () => device.send({ command: 'requestSources' }) }),
+	},
+	feedbacks: {
+		lit: feedback({
+			name: 'Lamp is on',
+			style: { bgcolor: 0xffcc00 },
+			when: () =>
+				Effect.map(
+					state.get,
+					Option.exists(({ level }) => level > 0),
+				),
+		}),
+	},
+	presets: {
+		off: { name: 'Turn off', text: `Off\n${state.text('level')}`, press: { id: 'off' }, when: { id: 'lit' } },
+	},
+}))
+```
+
+- An `action` has a `run`, a `feedback` a `when`, and a `value` a `read`. Add `options` to any of them, and its input is inferred from that schema.
+- `variables` creates typed variables that remember their latest values, so they can also hold the state. Use `publish` to change them. Only values that changed reach Companion.
+- Use `refresh` for the feedbacks that a change affects.
+- Use `reactions` to publish initial values or follow a stream. They start after registration and stop when the scope closes.
+- Use `Domain.dynamic` when discovery changes the available controls. An action that is already running finishes, even if its controls are rebuilt meanwhile. It can no longer publish variables then, so keep what it changes, and other long-lived state, outside the builder and handle frequent value updates in reactions.
+
+[The counter](src/domains/counter.ts) is a larger example. Import the [public API](src/module-api/index.ts) in module code. The adapter handles SDK callbacks, cancellation and JSON conversion. To answer HTTP requests or record actions, return `{ http, recording }` from `make`.
+
+### Test a domain
+
+A domain returns typed values, so a test can call its controls without Companion. Provide substitutes for the services it uses.
+
+```ts
+const program = Effect.gen(function* () {
+	const { actions, feedbacks, variables } = yield* lamp
+	yield* actions.off.run({})
+	assert.deepEqual(yield* variables.get, Option.some({ level: 0 }))
+	assert.equal(yield* feedbacks.lit.when({}), false)
+})
+await Effect.runPromise(program.pipe(Effect.scoped, Effect.provideService(Device, testDevice())))
+```
+
+See [the counter test](test/counter.test.ts) for a complete example with `testDevice` and `testSettings`.
 
 ## Check and package
 

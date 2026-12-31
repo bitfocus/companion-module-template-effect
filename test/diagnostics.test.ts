@@ -12,6 +12,8 @@ import {
 	ModuleStatus,
 	Status,
 	type Transport,
+	action,
+	variables,
 } from '../src/module-api/index.ts'
 import { makeSupervisor } from '../src/module-api/connection.ts'
 import { toCompanion, type Runtime } from '../src/module-api/instance.ts'
@@ -50,14 +52,8 @@ const settle = async () => {
 	}
 }
 
-const action = (name: string, run: Effect.Effect<void>) =>
-	Domain.define({
-		name,
-		variables: Schema.Struct({}),
-		actions: { run: { name, options: Schema.Struct({}) } },
-		feedbacks: {},
-		handlers: () => Effect.succeed({ actions: { run: () => run }, feedbacks: {} }),
-	})
+const runs = (name: string, run: Effect.Effect<void>) =>
+	Domain.define({}, () => ({ name, actions: { run: action({ name, run: () => run }) } }))
 
 const connect = (transport: Pick<Transport, 'open'>, whileConnected = Effect.void as Effect.Effect<void>) =>
 	Effect.gen(function* () {
@@ -108,8 +104,8 @@ await test('invalid settings name each field without revealing its value', async
 
 await test('a crash while mounting session controls is logged with its cause', async (t) => {
 	const make = Effect.gen(function* () {
-		yield* Domain.mount([action('First', Effect.void)])
-		const connection = yield* makeSupervisor({ whileConnected: Domain.mount([action('Second', Effect.void)]) })
+		yield* Domain.mount([runs('First', Effect.void)])
+		const connection = yield* makeSupervisor({ whileConnected: Domain.mount([runs('Second', Effect.void)]) })
 		yield* connection.replace(Option.some({ key: 'test', open: Effect.succeed({ listen: Effect.never }) }))
 	})
 	const { instance, statuses, logs } = start(t, make)
@@ -148,7 +144,7 @@ await test('a rejected device message is logged with the reason', async (t) => {
 await test('an action interrupted by a disconnect ends with a clear warning', async (t) => {
 	const dropped = await Effect.runPromise(Deferred.make<void, ConnectionError>())
 	const make = Effect.gen(function* () {
-		const connection = yield* makeSupervisor({ whileConnected: Domain.mount([action('Slow', Effect.never)]) })
+		const connection = yield* makeSupervisor({ whileConnected: Domain.mount([runs('Slow', Effect.never)]) })
 		yield* connection.replace(
 			Option.some({ key: 'test', open: Effect.succeed({ listen: Deferred.await(dropped) }) }),
 		)
@@ -161,4 +157,13 @@ await test('an action interrupted by a disconnect ends with a clear warning', as
 	await Effect.runPromise(Deferred.fail(dropped, new ConnectionError({ kind: 'transient', message: 'Gone' })))
 	assert.equal(await pending, undefined)
 	assert.match(logs.join('\n'), /^warn .*stopped before it finished.*endpoint=run/m)
+})
+
+await test('variables that a domain forgets to return are reported', async (t) => {
+	const forgetful = Domain.define({ state: variables(Schema.Struct({ level: Schema.Int })) }, ({ state }) => ({
+		name: 'Lamp',
+		reactions: [state.publish({ level: 1 })],
+	}))
+	const { instance } = start(t, Domain.mount([forgetful]))
+	await assert.rejects(instance.init({}, true), /Domain "Lamp" creates variables but does not return them/)
 })

@@ -19,6 +19,7 @@ import {
 	Upgrade,
 	actionFields,
 	feedbackFields,
+	action,
 } from '../src/module-api/index.ts'
 import { toCompanion } from '../src/module-api/instance.ts'
 
@@ -175,65 +176,59 @@ await test('lifecycle effects access shared services, configuration, independent
 await test('full definitions compose with domain actions and preserve host context, results and cancellation', async (t) => {
 	const config = Schema.Struct({})
 	const options = Schema.Struct({ name: Field.text({ label: 'Name' }) })
-	const device = Domain.define({
+	const device = Domain.define({}, () => ({
 		name: 'Device',
-		variables: Schema.Struct({}),
-		actions: { basic: { name: 'Basic', options: Schema.Struct({}) } },
-		feedbacks: {},
-		handlers: () =>
-			Effect.succeed({
-				actions: {
-					basic: (_, event) =>
-						ActionContext.use((ctx) => ctx.setCustomVariableValue('basic', event.surfaceId)),
-				},
-				feedbacks: {},
-				definitions: {
-					actions: {
-						disabled: false,
-						missing: undefined,
-						read: {
-							name: 'Read',
-							hasResult: true,
-							options: actionFields(options),
-							callback: (event) =>
-								ActionContext.use((ctx) =>
-									ctx.setCustomVariableValue('test', event.options.name).pipe(Effect.as(42)),
-								),
-							learnTimeout: Duration.seconds(2),
-							learn: () => Effect.succeed({ name: 'learned' }),
-							optionsToMonitorForSubscribe: ['name'],
-							subscribe: () => ActionContext.use((ctx) => ctx.setCustomVariableValue('subscribed', true)),
-							unsubscribe: () =>
-								ActionContext.use((ctx) => ctx.setCustomVariableValue('subscribed', false)),
-						},
-					},
-					feedbacks: {
-						disabled: false,
-						value: {
-							type: 'value',
-							name: 'Value',
-							options: feedbackFields(options),
-							callback: ({ previousOptions }) => Effect.succeed(previousOptions?.name ?? null),
-							learn: () => Effect.succeed({ name: 'original' }),
-							unsubscribe: ({ id }) => ModuleApi.use((api) => api.checkFeedbacksById(id)),
-						},
-						image: {
-							type: 'advanced',
-							name: 'Image',
-							options: [],
-							affectedProperties: ['text'],
-							callback: ({ image }) => Effect.succeed({ text: String(image?.width) }),
-						},
-					},
-					compositeElements: { meter: { type: 'composite', name: 'Meter', options: [], elements: [] } },
-					presets: () =>
-						Effect.succeed({
-							sections: [{ id: 'templates', name: 'Templates', definitions: [] }],
-							definitions: {},
-						}),
-				},
+		actions: {
+			basic: action({
+				name: 'Basic',
+				run: (_, event) => ActionContext.use((ctx) => ctx.setCustomVariableValue('basic', event?.surfaceId)),
 			}),
-	})
+		},
+		definitions: {
+			actions: {
+				disabled: false,
+				missing: undefined,
+				read: {
+					name: 'Read',
+					hasResult: true,
+					options: actionFields(options),
+					callback: (event) =>
+						ActionContext.use((ctx) =>
+							ctx.setCustomVariableValue('test', event.options.name).pipe(Effect.as(42)),
+						),
+					learnTimeout: Duration.seconds(2),
+					learn: () => Effect.succeed({ name: 'learned' }),
+					optionsToMonitorForSubscribe: ['name'],
+					subscribe: () => ActionContext.use((ctx) => ctx.setCustomVariableValue('subscribed', true)),
+					unsubscribe: () => ActionContext.use((ctx) => ctx.setCustomVariableValue('subscribed', false)),
+				},
+			},
+			feedbacks: {
+				disabled: false,
+				value: {
+					type: 'value',
+					name: 'Value',
+					options: feedbackFields(options),
+					callback: ({ previousOptions }) => Effect.succeed(previousOptions?.name ?? null),
+					learn: () => Effect.succeed({ name: 'original' }),
+					unsubscribe: ({ id }) => ModuleApi.use((api) => api.checkFeedbacksById(id)),
+				},
+				image: {
+					type: 'advanced',
+					name: 'Image',
+					options: [],
+					affectedProperties: ['text'],
+					callback: ({ image }) => Effect.succeed({ text: String(image?.width) }),
+				},
+			},
+			compositeElements: { meter: { type: 'composite', name: 'Meter', options: [], elements: [] } },
+			presets: () =>
+				Effect.succeed({
+					sections: [{ id: 'templates', name: 'Templates', definitions: [] }],
+					definitions: {},
+				}),
+		},
+	}))
 	let actions: Sdk.CompanionActionDefinitions = {}
 	let feedbacks: Sdk.CompanionFeedbackDefinitions = {}
 	const host = {

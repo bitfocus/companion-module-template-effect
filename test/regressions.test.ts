@@ -6,7 +6,17 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { Duration, Effect, Option, Schema, SchemaTransformation, Stream, SubscriptionRef } from 'effect'
 import { WebSocketServer, type WebSocket } from 'ws'
 import type ModuleInstance from '../src/entrypoint.ts'
-import { Connection, ConnectionError, Domain, Field, Module, Rpc, Status } from '../src/module-api/index.ts'
+import {
+	Connection,
+	ConnectionError,
+	Domain,
+	Field,
+	Module,
+	Rpc,
+	Status,
+	action,
+	variables,
+} from '../src/module-api/index.ts'
 import { toCompanion, type Runtime } from '../src/module-api/instance.ts'
 
 const Port = Module.configValues(
@@ -393,24 +403,20 @@ await test('an action keeps running when its controls are rebuilt', async (t) =>
 			config: Port,
 			make: Domain.mount([
 				Domain.dynamic(SubscriptionRef.changes(names), (name) =>
-					Domain.define({
+					Domain.define({}, () => ({
 						name: 'Route',
-						variables: Schema.Struct({}),
-						actions: { route: { name, options: Schema.Struct({}) } },
-						feedbacks: {},
-						handlers: () =>
-							Effect.succeed({
-								actions: {
-									route: () =>
-										Effect.sleep(Duration.millis(80)).pipe(
-											Effect.map(() => {
-												finished.push(name)
-											}),
-										),
-								},
-								feedbacks: {},
+						actions: {
+							route: action({
+								name,
+								run: () =>
+									Effect.sleep(Duration.millis(80)).pipe(
+										Effect.map(() => {
+											finished.push(name)
+										}),
+									),
 							}),
-					}),
+						},
+					})),
 				),
 			]),
 		}),
@@ -710,21 +716,18 @@ await test('an action from rebuilt controls cannot publish over the new ones', a
 			config: Port,
 			make: Domain.mount([
 				Domain.dynamic(SubscriptionRef.changes(names), (name) =>
-					Domain.define({
+					Domain.define({ state: variables(Schema.Struct({ label: Schema.String })) }, ({ state }) => ({
 						name: 'Route',
-						variables: Schema.Struct({ label: Schema.String }),
-						actions: { route: { name, options: Schema.Struct({}) } },
-						feedbacks: {},
-						handlers: ({ publish }) =>
-							Effect.succeed({
-								reactions: [publish({ label: name })],
-								actions: {
-									route: () =>
-										Effect.andThen(Effect.sleep(Duration.millis(60)), publish({ label: name })),
-								},
-								feedbacks: {},
+						variables: state,
+						actions: {
+							route: action({
+								name,
+								run: () =>
+									Effect.andThen(Effect.sleep(Duration.millis(60)), state.publish({ label: name })),
 							}),
-					}),
+						},
+						reactions: [state.publish({ label: name })],
+					})),
 				),
 			]),
 		}),

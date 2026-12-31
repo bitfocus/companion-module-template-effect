@@ -7,8 +7,8 @@ import { companionLogger } from '../src/module-api/logger.ts'
 import { BaseConfig, ConfigValues } from '../src/config.ts'
 import { counter } from '../src/domains/counter.ts'
 import { makeSettings, makeSettingsState } from '../src/module-api/settings.ts'
-import { ModuleApi, Domain } from '../src/module-api/index.ts'
-import { testApi, withDomains } from './api.ts'
+import { ModuleApi, Domain, type ActionDefinitions } from '../src/module-api/index.ts'
+import { testApi, testDevice, testSettings, withDomains } from './api.ts'
 
 const press = (amount: number) => ({
 	id: 'event',
@@ -22,12 +22,7 @@ const mountCounter = Effect.gen(function* () {
 	const { settings, accept } = yield* makeSettings(BaseConfig, yield* makeSettingsState<BaseConfig>())
 	yield* accept({})
 	const domain = yield* counter.pipe(
-		Effect.provideService(Device, {
-			receive: () => Stream.empty,
-			send: () => Effect.void,
-			request: () => Effect.never,
-			session: ({ key }) => ({ key, open: Effect.succeed({ listen: Effect.never }) }),
-		}),
+		Effect.provideService(Device, testDevice()),
 		Effect.provideService(ConfigValues, settings),
 	)
 	yield* Domain.mount([Effect.succeed(domain)])
@@ -41,7 +36,34 @@ const definitions = {
 	setPresetDefinitions: () => Effect.void,
 }
 
-await test('a domain can be run in isolation against a substitute ModuleApi', async () => {
+await test('a domain can be tested on its own, without Companion', async () => {
+	const config: BaseConfig = { target: 3, url: Option.none(), sourceCount: 0 }
+	const program = Effect.gen(function* () {
+		const { actions, feedbacks, variables, reactions } = yield* counter
+		assert.match((yield* Effect.flip(actions.add.run({ amount: 1 }))).message, /valid target/)
+		for (const reaction of reactions) {
+			yield* Effect.forkScoped(reaction, { startImmediately: true })
+		}
+		yield* actions.add.run({ amount: 2 })
+		assert.deepEqual(yield* variables.get, Option.some({ count: 2, target: 3 }))
+		assert.equal(yield* feedbacks.remaining.read({}), 1)
+		assert.equal(yield* feedbacks.atTarget.when({}), false)
+		yield* actions.add.run({ amount: 5 })
+		assert.equal(yield* feedbacks.atTarget.when({}), true)
+		yield* actions.reset.run({})
+		assert.deepEqual(yield* variables.get, Option.some({ count: 0, target: 3 }))
+	})
+	await Effect.runPromise(
+		program.pipe(
+			Effect.scoped,
+			Effect.provideService(Device, testDevice()),
+			Effect.provideService(ConfigValues, testSettings(config)),
+		),
+	)
+})
+
+await test('a mounted domain validates its input and publishes only what changed', async () => {
+	let registered: ActionDefinitions = {}
 	const published: unknown[] = []
 	const warnings: string[] = []
 	const logger = companionLogger({
@@ -52,6 +74,10 @@ await test('a domain can be run in isolation against a substitute ModuleApi', as
 	})
 	const api = testApi({
 		...definitions,
+		setActionDefinitions: (next) =>
+			Effect.sync(() => {
+				registered = next
+			}),
 		setVariableValues: (values) =>
 			Effect.sync(() => {
 				published.push(values)
@@ -59,8 +85,10 @@ await test('a domain can be run in isolation against a substitute ModuleApi', as
 	})
 	const program = Effect.gen(function* () {
 		const domain = yield* mountCounter
-		yield* domain.actions.add.callback(press(2))
-		yield* domain.actions.add.callback(press(1.5))
+		const { add } = registered
+		assert.ok(add)
+		yield* add.callback(press(2))
+		yield* add.callback(press(1.5))
 		yield* domain.settings.update((current) => ({ ...current, target: 2 }))
 		yield* Effect.yieldNow
 	})
@@ -90,9 +118,9 @@ await test('a slow publication cannot be overtaken by a later button press', asy
 
 	const program = Effect.gen(function* () {
 		const domain = yield* mountCounter
-		const add = domain.actions.add.callback
-		const first = yield* Effect.forkChild(add(press(1)), { startImmediately: true })
-		const second = yield* Effect.forkChild(add(press(2)), { startImmediately: true })
+		const { add } = domain.actions
+		const first = yield* Effect.forkChild(add.run({ amount: 1 }), { startImmediately: true })
+		const second = yield* Effect.forkChild(add.run({ amount: 2 }), { startImmediately: true })
 		yield* Deferred.succeed(release, undefined)
 		yield* Fiber.joinAll([first, second])
 	})

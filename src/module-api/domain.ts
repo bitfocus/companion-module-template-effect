@@ -18,29 +18,35 @@ import {
 import { ModuleApi } from './module-api.ts'
 
 type Endpoints = Record<string, { name: string; options: Form }>
-type Feedbacks = Record<string, { name: string; options: Form; style: CompanionFeedbackButtonStyleResult }>
-type Selection<T extends Endpoints> = {
-	[K in keyof T & string]: { id: K; options: T[K]['options']['Type'] }
+type Styled = { style: CompanionFeedbackButtonStyleResult; value?: never }
+type Valued = { value: Schema.Codec<unknown, unknown>; style?: never }
+type Feedbacks = Record<string, { name: string; options: Form } & (Styled | Valued)>
+type Selection<T extends Endpoints, Kind = unknown> = {
+	[K in keyof T & string]: T[K] extends Kind ? { id: K; options: T[K]['options']['Type'] } : never
 }[keyof T & string]
 type Button<A extends Endpoints, F extends Feedbacks> = {
 	name: string
 	text: string
 	press: Selection<A>
-	when?: Selection<F>
+	when?: Selection<F, Styled>
 }
 
-type Inputs<T extends Endpoints> = { [K in keyof T]: T[K]['options']['Type'] }
-type Handlers<T extends Endpoints, A, E, R = never> = {
-	readonly [K in keyof T]: (
-		input: Inputs<T>[K],
-		event: Omit<E, 'options'>,
-	) => Effect.Effect<A, { readonly message: string }, Scope.Scope | ModuleApi | ModuleStatus | R>
+type Handler<Input, Output, Event, R = never> = (
+	input: Input,
+	event: Omit<Event, 'options'>,
+) => Effect.Effect<Output, { readonly message: string }, Scope.Scope | ModuleApi | ModuleStatus | R>
+
+type Handlers<T extends Endpoints, Output, Event, R = never> = {
+	readonly [K in keyof T]: Handler<T[K]['options']['Type'], Output, Event, R>
 }
+type FeedbackResult<T> = T extends Valued ? T['value']['Type'] : boolean
 type Programs<A extends Endpoints, F extends Feedbacks> = {
 	readonly reactions?: readonly Reaction[]
 	readonly actions: Handlers<A, void, CompanionActionEvent, ActionContext>
 	readonly definitions?: Definitions
-	readonly feedbacks: Handlers<F, boolean, CompanionFeedbackInfo>
+	readonly feedbacks: {
+		readonly [K in keyof F]: Handler<F[K]['options']['Type'], FeedbackResult<F[K]>, CompanionFeedbackInfo>
+	}
 }
 
 function bind<T extends Endpoints, B, E extends { options: unknown }, R>(
@@ -48,9 +54,12 @@ function bind<T extends Endpoints, B, E extends { options: unknown }, R>(
 	lifetime: Scope.Scope,
 	endpoints: T,
 	handlers: Handlers<T, B, E, R>,
-	fallback: B,
 ) {
-	return <K extends keyof T & string>(key: K) => {
+	return <Output>(
+		key: keyof T & string,
+		fallback: Output,
+		encode: (value: B) => Effect.Effect<Output, Schema.SchemaError>,
+	) => {
 		const decode = api.json.decode(endpoints[key].options)
 		const handler = handlers[key]
 		return (event: E) =>
@@ -60,6 +69,7 @@ function bind<T extends Endpoints, B, E extends { options: unknown }, R>(
 				}
 				const run = decode(event.options).pipe(
 					Effect.flatMap((input) => handler(input, event)),
+					Effect.flatMap(encode),
 					Effect.catch((error) =>
 						Effect.logWarning(error.message).pipe(
 							Effect.annotateLogs({ endpoint: key }),
@@ -117,14 +127,12 @@ export const Domain = {
 			lifetime,
 			contract.actions,
 			handlers.actions,
-			undefined,
 		)
-		const feedback = bind<F, boolean, CompanionFeedbackInfo, never>(
+		const feedback = bind<F, unknown, CompanionFeedbackInfo, never>(
 			api,
 			lifetime,
 			contract.feedbacks,
 			handlers.feedbacks,
-			false,
 		)
 		return {
 			name: contract.name,
@@ -133,15 +141,24 @@ export const Domain = {
 			actions: Record.map(contract.actions, (item, id) => ({
 				name: item.name,
 				options: actionFields(item.options),
-				callback: action(id),
+				callback: action(id, undefined, Effect.succeed),
 			})),
-			feedbacks: Record.map(contract.feedbacks, (item, id) => ({
-				type: 'boolean' as const,
-				name: item.name,
-				options: feedbackFields(item.options),
-				defaultStyle: item.style,
-				callback: feedback(id),
-			})),
+			feedbacks: Record.map(contract.feedbacks, (item, id) => {
+				const fields = { name: item.name, options: feedbackFields(item.options) }
+				if (item.value) {
+					return {
+						...fields,
+						type: 'value' as const,
+						callback: feedback(id, null, api.json.encode(item.value)),
+					}
+				}
+				return {
+					...fields,
+					type: 'boolean' as const,
+					defaultStyle: item.style,
+					callback: feedback(id, false, Schema.decodeUnknownEffect(Schema.Boolean)),
+				}
+			}),
 			variables: Record.map(contract.variables.fields, (field, id) => ({
 				name: Schema.resolveAnnotations(field)?.title ?? id,
 			})),

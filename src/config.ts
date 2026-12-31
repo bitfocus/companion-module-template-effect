@@ -71,6 +71,7 @@ export const BaseConfig = Effect.gen(function* () {
 	})
 })
 export type BaseConfig = Effect.Success<typeof BaseConfig>['Type']
+export const ConfigValues = Module.configValues(BaseConfig)
 
 export function sourceChoices(config: BaseConfig): readonly Source[] {
 	const sources = detected(config)?.sources ?? []

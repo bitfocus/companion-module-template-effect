@@ -5,19 +5,28 @@ import type { DomainRegistry } from './domain-registry.ts'
 import { configFields, type Form } from './fields.ts'
 import type { ModuleStatus } from './module-status.ts'
 import { ModuleApi, type Run } from './module-api.ts'
-import { currentConfig, generateConfig, makeSettingsState, type ConfigEffect } from './settings.ts'
+import {
+	configValues,
+	currentConfig,
+	generateConfig,
+	makeSettingsState,
+	resolveConfig,
+	type ConfigSource,
+	type ConfigDependency,
+} from './settings.ts'
 import { ModuleBase, type Make } from './module-base.ts'
 import { toUpgradeScript, type Upgrade } from './upgrades.ts'
 
 type Runtime = DomainRegistry | ModuleApi | ModuleStatus | Scope.Scope | Socket.WebSocketConstructor
 type Definition<S extends Form, R> = {
-	readonly config: ConfigEffect<S>
-	readonly make: Make<S['Type'], R>
+	readonly config: ConfigSource<S>
+	readonly make: Make<S['Type'], R | ConfigDependency<S>>
 	readonly upgrades?: readonly Upgrade[]
 	readonly options?: Partial<InstanceBaseOptions>
 }
 
 export const Module = {
+	configValues,
 	currentConfig,
 	define<S extends Form, R extends Runtime>(spec: Definition<S, R>): Definition<S, R> {
 		return spec
@@ -25,6 +34,7 @@ export const Module = {
 }
 
 export function toCompanion<S extends Form>(spec: Definition<S, Runtime>) {
+	const config = resolveConfig(spec.config)
 	class Instance extends InstanceBase {
 		constructor(internal: unknown) {
 			super(internal)
@@ -36,7 +46,7 @@ export function toCompanion<S extends Form>(spec: Definition<S, Runtime>) {
 		readonly #api = ModuleApi.layer(this, this.#run)
 		readonly #runtime: ManagedRuntime.ManagedRuntime<ModuleApi | ModuleStatus | ModuleBase, never> =
 			ManagedRuntime.make(
-				ModuleBase.layer(spec.config, spec.make, this.#settings).pipe(
+				ModuleBase.layer(config, spec.make, this.#settings).pipe(
 					Layer.provide(Socket.layerWebSocketConstructorGlobal),
 					Layer.provideMerge(this.#api),
 				),
@@ -63,7 +73,7 @@ export function toCompanion<S extends Form>(spec: Definition<S, Runtime>) {
 		}
 		getConfigFields() {
 			return SubscriptionRef.get(this.#settings).pipe(
-				Effect.flatMap(({ lastValid }) => generateConfig(spec.config, lastValid)),
+				Effect.flatMap(({ lastValid }) => generateConfig(config.schema, lastValid)),
 				Effect.map(configFields),
 				Effect.provide(this.#api),
 				Effect.runSync,

@@ -6,6 +6,7 @@ Set **Target count** to a whole number from 1 to 9999. The default is 10. Leave 
 
 - **Count up** adds one, shows the count and target, and turns green once the count reaches the target.
 - **Reset count** sets the count to zero and keeps the remote activity history.
+- **Request sources** asks the connected server for its current list of sources. Each source gets a preset that selects it and highlights the selection. Its button text follows name changes.
 - **Clear remote activity** appears while connected and shows the number of updates and the last increment for this session. It turns blue when updates arrive. Press it to clear the history and keep the count.
 
 ## Remote input
@@ -16,9 +17,15 @@ The connection retries temporary failures automatically. Local buttons still wor
 
 ## Custom buttons
 
-Use **Add to count** to add a whole number from 1 to 9999. Use **Count has reached the target** or **Received a remote update** to change a button's appearance.
+To build your own **Count up** button, start with a blank button and a target of 3.
 
-For a connection labeled `counter`, use `$(counter:count)`, `$(counter:target)`, `$(counter:updates)` and `$(counter:lastAmount)` in button text. Replace `counter` with your connection label.
+1. Add the **Add to count** action and set **Amount** to 1. The action accepts whole numbers from 1 to 9999.
+2. Set the button text to `$(counter:count) / $(counter:target)`. Replace `counter` with your connection label.
+3. Add the **Count has reached the target** feedback. The button turns green when the count reaches 3 and stays green until the count falls below the target.
+
+The **Amount left to reach the target** value feedback returns the remaining amount as a number. For example, a count of 1 and target of 3 returns 2. Once the target is reached it returns 0.
+
+For remote activity, use `$(counter:updates)` and `$(counter:lastAmount)` in button text and **Received a remote update** to highlight the button.
 
 ## Discovered sources
 
@@ -28,6 +35,6 @@ For offline programming, set a count from 1 to 1024. This fixes the source IDs t
 
 While connected, press **Request sources** to send `{"command":"requestSources"}` to the server. The server can reply with its current inventory or announce changes on its own.
 
-A server can announce a complete list of sources with a message such as `{"model":"Router Mini","sources":[{"id":2,"label":"Camera"},{"id":7,"label":"Replay"}]}`. Each source gets a preset. The **Select source** action changes the local selection, and **Source selected** highlights the corresponding button. This example does not send routing commands.
+A server can announce a complete list of sources with a message such as `{"model":"Router Mini","sources":[{"id":2,"label":"Camera"},{"id":7,"label":"Replay"}]}`. The **Select source** action changes the local selection, and **Source selected** highlights the corresponding button. This example does not send routing commands.
 
 Use `$(counter:selectedSource)` for the selected name and `$(counter:source_7)` for the current label of source 7. The server can rename sources by sending the updated list with the same numeric IDs. IDs must be unique integers from 1 to 65535. Send `{"model":"Router Mini","sources":[]}` to remove the source controls.

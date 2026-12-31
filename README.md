@@ -13,27 +13,36 @@ Use Node.js 26.13 or a newer 26.x release and a Companion build with the Node 26
 
 Set **Manual source count** to 4 to try the source selector offline. The [module help](companion/HELP.md) includes WebSocket messages for testing live updates and discovery.
 
+## How a button works
+
+Open [the counter domain](src/domains/counter.ts) and follow **Count up** from its preset to its handlers.
+
+| Part             | What the example does                                                                                                                |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Preset           | **Count up** binds `press` to `add` with an amount of 1 and `when` to `atTarget`.                                                    |
+| Action           | **Add to count** validates the amount, updates the count and publishes the new state.                                                |
+| Variables        | `variable('count')` and `variable('target')` put live values in the button text, using the connection label.                         |
+| Boolean feedback | **Count has reached the target** turns the button green at or above the target.                                                      |
+| Value feedback   | **Amount left to reach the target** returns a number. With a target of 3, pressing the button takes it from 3 to 2, 1 and finally 0. |
+
+Use `style` for a boolean feedback and `value` for a result schema such as `Schema.Int`. Only boolean feedbacks can drive a preset’s `when`. The [sources domain](src/domains/sources.ts) shows how to generate one preset per device input and keep its text current after a rename.
+
 ## Choose when controls are available
 
-Companion runs `make` in [src/main.ts](src/main.ts) once per module instance. Call `Domain.mount` in `make` for controls that should work offline. Call it in `whileConnected` for controls that should start fresh with each session.
+Companion runs `make` in [src/main.ts](src/main.ts) once per module instance. Mount persistent domains directly. Use `Connection.mount` for each independent connection and mount its session-specific domains inside `whileConnected`.
 
 ```ts
-export const make = Effect.fn('Example.make')(
-	function* (settings: Settings<BaseConfig>) {
-		const device = yield* Device
-		yield* Domain.mount([sources, counter(settings)])
-		const connection = yield* Connection.make({
-			whileConnected: Domain.mount([discovery, activity]),
-		})
-		return {
-			configure: (config: BaseConfig) => connection.replace(device.session(config)),
-			invalidConfig: connection.stop,
-		}
-	},
-	(setup, settings) => Effect.provideServiceEffect(setup, Device, Device.make(settings)),
-)
+export const make = Effect.gen(function* () {
+	const settings = yield* ConfigValues
+	const device = yield* Device
+	yield* Domain.mount([sources, counter])
+	yield* Connection.mount(settings, {
+		session: device.session,
+		whileConnected: Domain.mount([discovery, activity]),
+	})
+}).pipe(Effect.provideServiceEffect(Device, Device.make))
 
-export default Module.define({ config: BaseConfig, upgrades, make })
+export default Module.define({ config: ConfigValues, upgrades, make })
 ```
 
 | Domain                                     | What happens on reconnect                                                                         |
@@ -49,17 +58,27 @@ If every control needs a live device, mount all domains in `whileConnected`. Thi
 
 ### Define settings
 
-[BaseConfig](src/config.ts) is a synchronous Effect that returns the configuration schema. Use [Field](src/module-api/fields.ts) to define each input’s editor and decoded type together. The example composes `Field.text` with `Schema.decodeTo` to turn a blank WebSocket URL into `Option.none()`.
+[BaseConfig](src/config.ts) is a synchronous Effect that builds the form schema. Use [Field](src/module-api/fields.ts) to define each editor and its decoded type together. Read previous values with `Module.currentConfig` when the form depends on device discovery.
 
-- Read previous values with `Module.currentConfig` when generating the form.
-- Use `settings.changes` to react to user edits and device reports.
+Derive the live service once with `export const ConfigValues = Module.configValues(BaseConfig)`. Register it as `config: ConfigValues` in `Module.define`. Each module instance gets its own settings, shared by the device and domains.
+
+```ts
+const settings = yield * ConfigValues
+const targets = settings.changes.pipe(
+	Stream.map(({ target }) => target),
+	Stream.changes,
+)
+```
+
+- Read the current snapshot with `yield* settings.get`. It returns `Option.none()` until the settings are valid.
+- Subscribe to `settings.changes` for the current valid values and subsequent edits or device reports.
 - Save stable discovery data with `settings.update` and `Field.stored`. Use `Field.secret` for credentials.
 
 ### Connect to a device
 
 Each Companion instance gets one [Device](src/device.ts) service. A domain uses `const device = yield* Device` to subscribe to `device.increments` or `device.sources`, or to run a command with `yield* device.requestSources`. Persistent subscriptions survive reconnects.
 
-Define incoming and outgoing schemas in the device service. `webSocketClient` handles JSON conversion and sends commands in order on the current socket. A call made offline fails with `ConnectionError`. Pending commands are never replayed on a new connection. Keep the session key stable across unrelated config edits so `connection.replace` can reuse the connection.
+Define incoming and outgoing schemas in the device service. `webSocketClient` handles JSON conversion and sends commands in order on the current socket. A call made offline fails with `ConnectionError`. Pending commands are never replayed on a new connection. `Connection.mount` reuses a live session while its key stays the same. A new key closes the old session first. Invalid settings stop the connection, and returning `Option.none()` from `session` selects offline mode.
 
 The [supervisor](src/module-api/connection.ts) retries transient failures with exponential backoff and jitter. Authentication and configuration failures wait for settings to be reapplied. Use [ModuleStatus](src/module-api/module-status.ts) to set and clear named warnings independently. Native Effect logs go to Companion.
 

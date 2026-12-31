@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { Deferred, Effect, Fiber, Layer, Option, Schema, Stream, SubscriptionRef } from 'effect'
 import { Device } from '../src/device.ts'
 import { companionLogger } from '../src/module-api/logger.ts'
-import { BaseConfig } from '../src/config.ts'
+import { BaseConfig, ConfigValues } from '../src/config.ts'
 import { counter } from '../src/domains/counter.ts'
 import { makeSettings, makeSettingsState } from '../src/module-api/settings.ts'
 import { ModuleApi, Domain } from '../src/module-api/index.ts'
@@ -20,7 +20,10 @@ const press = (amount: number) => ({
 const mountCounter = Effect.gen(function* () {
 	const { settings, accept } = yield* makeSettings(BaseConfig, yield* makeSettingsState<BaseConfig>())
 	yield* accept({})
-	const domain = yield* counter(settings).pipe(Effect.provideService(Device, yield* Device.make(settings)))
+	const domain = yield* counter.pipe(
+		Effect.provideServiceEffect(Device, Device.make),
+		Effect.provideService(ConfigValues, settings),
+	)
 	yield* Domain.mount([Effect.succeed(domain)])
 	return { actions: domain.actions, settings }
 }).pipe(withDomains)

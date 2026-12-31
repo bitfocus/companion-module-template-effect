@@ -12,7 +12,10 @@ async function connect(t: TestContext, config: { target?: number; url?: string }
 		add: { options: { amount: number } }
 		reset: { options: Record<string, never> }
 	}>
-	let feedbacks: CompanionFeedbackDefinitions<{ atTarget: { type: 'boolean'; options: Record<string, never> } }>
+	let feedbacks: CompanionFeedbackDefinitions<{
+		atTarget: { type: 'boolean'; options: Record<string, never> }
+		remaining: { type: 'value'; options: Record<string, never> }
+	}>
 	const values: { count?: number; target?: number } = {}
 	const host = {
 		_isInstanceContext: true,
@@ -24,8 +27,8 @@ async function connect(t: TestContext, config: { target?: number; url?: string }
 		setFeedbackDefinitions(definitions: typeof feedbacks) {
 			feedbacks = definitions
 		},
-		setVariableDefinitions() {},
-		setPresetDefinitions() {},
+		setVariableDefinitions: t.mock.fn(),
+		setPresetDefinitions: t.mock.fn(),
 		setVariableValues: t.mock.fn((next: typeof values) => {
 			Object.assign(values, next)
 		}),
@@ -51,6 +54,13 @@ async function connect(t: TestContext, config: { target?: number; url?: string }
 			assert.ok(actions.reset)
 			await actions.reset.callback({ ...event, actionId: 'reset', options: {} }, context)
 		},
+		async remaining() {
+			assert.ok(feedbacks.remaining && feedbacks.remaining.type === 'value')
+			return feedbacks.remaining.callback(
+				{ ...event, type: 'value', feedbackId: 'remaining', options: {}, previousOptions: null },
+				{ type: 'feedback', signal },
+			)
+		},
 		async atTarget() {
 			assert.ok(feedbacks.atTarget)
 			return feedbacks.atTarget.callback(
@@ -60,6 +70,28 @@ async function connect(t: TestContext, config: { target?: number; url?: string }
 		},
 	}
 }
+
+await test('Count up links the action, feedback and live variables on one preset', async (t) => {
+	const counter = await connect(t, { target: 3 })
+	assert.deepEqual(counter.host.setVariableDefinitions.mock.calls[0].arguments[0], {
+		count: { name: 'Current count' },
+		target: { name: 'Target count' },
+	})
+	assert.partialDeepStrictEqual(counter.host.setPresetDefinitions.mock.calls[0].arguments[1], {
+		add: {
+			name: 'Count up',
+			style: { text: '+1\n$(counter:count) / $(counter:target)' },
+			steps: [{ down: [{ actionId: 'add', options: { amount: 1 } }] }],
+			feedbacks: [{ feedbackId: 'atTarget', options: {}, style: { bgcolor: 0x147a44 } }],
+		},
+	})
+	for (const count of [1, 2, 3]) {
+		await counter.add(1)
+		assert.equal(counter.values.count, count)
+		assert.equal(await counter.remaining(), 3 - count)
+		assert.equal(await counter.atTarget(), count === 3)
+	}
+})
 
 await test('actions publish variables and refresh feedback when the target is reached or reset', async (t) => {
 	const counter = await connect(t, { target: 3 })
@@ -73,7 +105,7 @@ await test('actions publish variables and refresh feedback when the target is re
 	assert.equal(await counter.atTarget(), false)
 	assert.deepEqual(
 		counter.host.checkFeedbacks.mock.calls.map((call) => call.arguments),
-		[[['atTarget']], [['atTarget']], [['atTarget']]],
+		[[['atTarget', 'remaining']], [['atTarget', 'remaining']], [['atTarget', 'remaining']]],
 	)
 })
 
@@ -104,11 +136,14 @@ await test('invalid input leaves the last good state intact and a corrected targ
 })
 
 await test('concurrent actions accumulate independently for each connection', async (t) => {
-	const first = await connect(t)
-	const second = await connect(t)
+	const first = await connect(t, { target: 3 })
+	const second = await connect(t, { target: 7 })
 	await Promise.all([first.add(1), first.add(2), second.add(4)])
-	assert.equal(first.values.count, 3)
-	assert.equal(second.values.count, 4)
+	assert.deepEqual(first.values, { count: 3, target: 3 })
+	assert.deepEqual(second.values, { count: 4, target: 7 })
+	await first.instance.configUpdated({ target: 5 })
+	assert.equal(await first.remaining(), 2)
+	assert.equal(await second.remaining(), 3)
 })
 
 await test('an already cancelled action cannot change the count', async (t) => {
@@ -129,6 +164,7 @@ await test('an invalid initial target leaves actions inactive until a valid conf
 	const counter = await connect(t, { target: 0 })
 	await counter.add(4)
 	assert.deepEqual(counter.values, {})
+	assert.equal(await counter.remaining(), null)
 	assert.equal(await counter.atTarget(), false)
 	assert.equal(counter.host.checkFeedbacks.mock.callCount(), 0)
 	await counter.instance.configUpdated({ target: 2 })
@@ -137,15 +173,25 @@ await test('an invalid initial target leaves actions inactive until a valid conf
 	assert.equal(await counter.atTarget(), true)
 })
 
-await test('only threshold crossings recheck feedback after initialization', async (t) => {
+await test('each feedback refreshes only when its result changes', async (t) => {
 	const counter = await connect(t, { target: 3 })
+	const calls = counter.host.checkFeedbacks.mock
+	calls.resetCalls()
 	await counter.reset()
 	await counter.add(1)
 	await counter.instance.configUpdated({ target: 3 })
-	assert.equal(counter.host.checkFeedbacks.mock.callCount(), 1)
+	assert.deepEqual(
+		calls.calls.map((call) => call.arguments),
+		[[['remaining']]],
+	)
 	await counter.add(2)
 	await counter.add(1)
-	assert.equal(counter.host.checkFeedbacks.mock.callCount(), 2)
+	assert.equal(await counter.remaining(), 0)
+	assert.equal(calls.callCount(), 2)
 	await counter.instance.configUpdated({ target: 5 })
-	assert.equal(counter.host.checkFeedbacks.mock.callCount(), 3)
+	assert.equal(await counter.remaining(), 1)
+	assert.deepEqual(
+		calls.calls.map((call) => call.arguments),
+		[[['remaining']], [['atTarget', 'remaining']], [['atTarget', 'remaining']]],
+	)
 })

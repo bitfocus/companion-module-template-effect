@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Effect, Option, Redacted, Schema, Stream } from 'effect'
+import { testApi } from './api.ts'
 import ModuleInstance from '../src/module-api/entrypoint.ts'
 import { InstanceBase } from '@companion-module/base'
 import { toCompanion } from '../src/module-api/instance.ts'
@@ -77,6 +78,48 @@ await test('a scoped shared socket streams datagrams, sends packets and leaves t
 			port: 1234,
 		},
 	])
+})
+
+await test('value feedbacks validate options, encode the result and retire with their domain', async () => {
+	const domain = Domain.define({
+		name: 'Readout',
+		variables: Schema.Struct({}),
+		actions: {},
+		feedbacks: {
+			read: {
+				name: 'Read',
+				options: Schema.Struct({ channel: Field.integer({ label: 'Channel', min: 1, max: 8, default: 1 }) }),
+				value: Schema.BigInt,
+			},
+		},
+		handlers: () =>
+			Effect.succeed({
+				actions: {},
+				feedbacks: { read: ({ channel }) => Effect.succeed(BigInt(channel)) },
+			}),
+	})
+	const event = (channel: number) => ({
+		id: 'test',
+		controlId: 'button',
+		feedbackId: 'read',
+		type: 'value' as const,
+		options: { channel },
+		previousOptions: null,
+	})
+	const program = Effect.gen(function* () {
+		const read = yield* Effect.scoped(
+			Effect.gen(function* () {
+				const { feedbacks } = yield* domain
+				const read = feedbacks.read
+				assert.equal(read.type, 'value')
+				assert.equal(yield* read.callback(event(2)), '2')
+				assert.equal(yield* read.callback(event(9)), null)
+				return read
+			}),
+		)
+		assert.equal(yield* read.callback(event(2)), null)
+	})
+	await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(testApi())))
 })
 
 await test('domains share one registration and conflicting IDs are rejected', async (t) => {
@@ -310,22 +353,26 @@ await test('the generated port limit applies to the editor, host edits and modul
 			input: Field.integer({ label: 'Input', min: 1, max, default: 1 }),
 		})
 	})
+	const ConfigValues = Module.configValues(config)
 	const accepted: number[] = []
 	const { Instance } = toCompanion({
-		config,
-		make: (settings) =>
-			Effect.succeed({
+		config: ConfigValues,
+		make: Effect.gen(function* () {
+			const settings = yield* ConfigValues
+			return {
 				init: () =>
 					Effect.gen(function* () {
 						yield* settings.update((current) => ({ ...current, ports: 4 })).pipe(Effect.orDie)
 						assert.ok(yield* Effect.isFailure(settings.update((current) => ({ ...current, input: 5 }))))
 					}),
 				invalidConfig: settings.update((current) => ({ ...current, ports: 64 })).pipe(Effect.orDie),
-				configure: ({ input }) =>
-					Effect.sync(() => {
-						accepted.push(input)
+				configure: () =>
+					Effect.gen(function* () {
+						const current = Option.getOrThrow(yield* settings.get)
+						accepted.push(current.input)
 					}),
-			}),
+			}
+		}),
 	})
 	const saveConfig = t.mock.fn()
 	const updateStatus = t.mock.fn()

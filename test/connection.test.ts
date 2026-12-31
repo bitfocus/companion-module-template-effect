@@ -236,7 +236,7 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 		sockets.push(client)
 		return client
 	})
-	const live = ModuleBase.layer(BaseConfig, definition.make).pipe(Layer.provideMerge(Layer.merge(api, socket)))
+	const live = ModuleBase.layer(definition.config, definition.make).pipe(Layer.provideMerge(Layer.merge(api, socket)))
 	const config = { url: 'ws://localhost:8080' }
 	const program = Effect.gen(function* () {
 		const { configure } = yield* ModuleBase
@@ -315,6 +315,50 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 	assert.ok(sockets[2].closed)
 })
 
+await test('mounted connections reuse live sessions and retry terminal failures on an identical save', async () => {
+	const attempts: string[] = []
+	const closed: string[] = []
+	const live = ModuleBase.layer(BaseConfig, (settings) =>
+		Connection.mount(settings, {
+			session: ({ url }) =>
+				Option.map(url, (key) => ({
+					key,
+					open: Effect.gen(function* () {
+						attempts.push(key)
+						if (attempts.length === 1) {
+							return yield* new ConnectionError({ kind: 'authentication', message: 'Denied' })
+						}
+						yield* Effect.addFinalizer(() => Effect.sync(() => closed.push(key)))
+						return { listen: Effect.never }
+					}),
+				})),
+		}),
+	).pipe(Layer.provideMerge(runtime([])))
+	const program = Effect.gen(function* () {
+		const { configure } = yield* ModuleBase
+		const config = { url: 'ws://one' }
+		const tick = TestClock.adjust(Duration.millis(1))
+		yield* configure(config)
+		yield* TestClock.adjust(Duration.minutes(1))
+		assert.deepEqual(attempts, [config.url])
+		yield* configure(config)
+		yield* tick
+		yield* configure({ ...config, target: 5 })
+		yield* tick
+		assert.deepEqual(attempts, [config.url, config.url])
+		assert.deepEqual(closed, [])
+		yield* configure({ url: 'ws://two' })
+		assert.deepEqual(closed, [config.url])
+		yield* tick
+		yield* configure({ url: '' })
+		assert.deepEqual(closed, [config.url, 'ws://two'])
+		yield* configure(config)
+		yield* tick
+	})
+	await Effect.runPromise(program.pipe(Effect.provide(live)))
+	assert.deepEqual(closed, ['ws://one', 'ws://two', 'ws://one'])
+})
+
 await test('discovery updates only the affected definitions and keeps source IDs, state and subscribers', async () => {
 	const sockets: FakeSocket[] = []
 	const transport = Layer.succeed(Socket.WebSocketConstructor, () => {
@@ -362,7 +406,9 @@ await test('discovery updates only the affected definitions and keeps source IDs
 			},
 		},
 	)
-	const live = ModuleBase.layer(BaseConfig, definition.make).pipe(Layer.provideMerge(Layer.merge(api, transport)))
+	const live = ModuleBase.layer(definition.config, definition.make).pipe(
+		Layer.provideMerge(Layer.merge(api, transport)),
+	)
 	const tick = TestClock.adjust(Duration.millis(1))
 	const program = Effect.gen(function* () {
 		const { configure } = yield* ModuleBase
@@ -379,6 +425,9 @@ await test('discovery updates only the affected definitions and keeps source IDs
 		}
 		assert.ok(actions.add)
 		assert.equal(action(), undefined)
+		assert.partialDeepStrictEqual(presets.requestSources, {
+			steps: [{ down: [{ actionId: 'requestSources', options: {} }] }],
+		})
 		const snapshot = '{"model":"Switcher","sources":[{"id":2,"label":"Camera"},{"id":7,"label":"Replay"}]}'
 		socket.receive(snapshot)
 		yield* tick
@@ -388,7 +437,13 @@ await test('discovery updates only the affected definitions and keeps source IDs
 		])
 		assert.ok(feedbacks.sourceSelected)
 		assert.ok(variables.includes('source_7'))
-		assert.ok(presets.select_7)
+		const button = presets.select_7
+		assert.ok(button && button.type === 'simple')
+		assert.equal(button.name, 'Replay')
+		assert.equal(button.style.text, '$(demo:source_7)')
+		assert.deepEqual(button.steps[0].down, [{ actionId: 'selectSource', options: { source: 7 } }])
+		assert.partialDeepStrictEqual(button.feedbacks, [{ feedbackId: 'sourceSelected', options: { source: 7 } }])
+		assert.equal(values.source_7, 'Replay')
 		const select = action()
 		assert.ok(select)
 		const press = (source: number) => ({
@@ -422,6 +477,7 @@ await test('discovery updates only the affected definitions and keeps source IDs
 		assert.equal(choices()[1].label, 'Graphics')
 		assert.equal(values.selectedSource, 'Graphics')
 		assert.equal(values.source_7, 'Graphics')
+		assert.partialDeepStrictEqual(presets.select_7, { name: 'Graphics', style: { text: button.style.text } })
 		assert.deepEqual(patches.at(-1), { source_7: 'Graphics', selectedSource: 'Graphics' })
 		assert.equal(shapes, 3)
 		assert.equal(rebuilds, 4)
@@ -462,6 +518,7 @@ await test('discovery updates only the affected definitions and keeps source IDs
 		assert.equal(action(), undefined)
 		assert.equal(feedbacks.sourceSelected, undefined)
 		assert.equal(presets.select_2, undefined)
+		assert.equal(presets.requestSources, undefined)
 		assert.ok(actions.add)
 		assert.equal(actions.clearActivity, undefined)
 		assert.equal(values.count, 3)
@@ -585,7 +642,9 @@ await test('cached controls are ready before the socket opens and discovery can 
 		assert.ok(socket.closed)
 		assert.ok(actions.selectSource)
 	})
-	const live = ModuleBase.layer(BaseConfig, definition.make).pipe(Layer.provideMerge(Layer.merge(api, transport)))
+	const live = ModuleBase.layer(definition.config, definition.make).pipe(
+		Layer.provideMerge(Layer.merge(api, transport)),
+	)
 	await Effect.runPromise(program.pipe(Effect.provide(live.pipe(Layer.provideMerge(TestClock.layer())))))
 })
 
@@ -625,7 +684,9 @@ await test(
 				},
 			},
 		)
-		const live = ModuleBase.layer(BaseConfig, definition.make).pipe(Layer.provideMerge(Layer.merge(api, transport)))
+		const live = ModuleBase.layer(definition.config, definition.make).pipe(
+			Layer.provideMerge(Layer.merge(api, transport)),
+		)
 		const tick = TestClock.adjust(Duration.millis(1))
 		const program = Effect.gen(function* () {
 			const { configure } = yield* ModuleBase

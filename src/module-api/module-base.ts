@@ -1,8 +1,16 @@
 import type { CompanionHTTPRequest, CompanionHTTPResponse } from '@companion-module/base'
-import { Context, Effect, Layer, type Scope, Semaphore } from 'effect'
+import { Context, Effect, Layer, Option, type Scope, Semaphore } from 'effect'
 import { DomainRegistry } from './domain-registry.ts'
 import type { Form } from './fields.ts'
-import { makeSettings, makeSettingsState, type ConfigEffect, type Settings, type SettingsState } from './settings.ts'
+import {
+	makeSettings,
+	makeSettingsState,
+	resolveConfig,
+	type ConfigSource,
+	type ConfigDependency,
+	type Settings,
+	type SettingsState,
+} from './settings.ts'
 import { ModuleApi, Status } from './module-api.ts'
 import { ModuleStatus } from './module-status.ts'
 
@@ -32,20 +40,25 @@ export class ModuleBase extends Context.Service<
 	}
 >()('companion/ModuleBase') {
 	static layer<S extends Form, R>(
-		config: ConfigEffect<S>,
-		make: Make<S['Type'], R>,
+		config: ConfigSource<S>,
+		make: Make<S['Type'], R | ConfigDependency<S>>,
 		state?: SettingsState<S['Type']>,
 	) {
 		type C = S['Type']
+		const ConfigValues = resolveConfig(config)
 		return Layer.effect(
 			this,
 			Effect.gen(function* () {
 				const status = yield* ModuleStatus
 				const ref = state ?? (yield* makeSettingsState<C>())
-				const { settings, accept } = yield* makeSettings(config, ref)
+				const { settings, accept, notify } = yield* makeSettings(ConfigValues.schema, ref)
 				const domains = yield* DomainRegistry.make
 				const setup = typeof make === 'function' ? make(settings) : make
-				const hooks: Lifecycle<C> = (yield* Effect.provideService(setup, DomainRegistry, domains)) ?? {}
+				const hooks: Lifecycle<C> =
+					(yield* setup.pipe(
+						Effect.provideService(ConfigValues, settings),
+						Effect.provideService(DomainRegistry, domains),
+					)) ?? {}
 				const cleanup = hooks.destroy
 				if (cleanup) {
 					yield* Effect.addFinalizer(() => cleanup)
@@ -60,6 +73,7 @@ export class ModuleBase extends Context.Service<
 						yield* hooks.configUpdated?.(next) ?? Effect.void
 					}
 					yield* hooks.configure?.(next) ?? Effect.void
+					yield* notify(Option.some(next))
 					yield* domains.refreshLabel
 					yield* status.clear(configSource)
 					pendingInit = undefined
@@ -71,10 +85,12 @@ export class ModuleBase extends Context.Service<
 					yield* accept(input).pipe(
 						Effect.matchEffect({
 							onFailure: () =>
-								Effect.andThen(
-									status.set(configSource, Status.BadConfig, 'Check the connection settings.'),
-									hooks.invalidConfig ?? Effect.void,
-								),
+								status
+									.set(configSource, Status.BadConfig, 'Check the connection settings.')
+									.pipe(
+										Effect.andThen(notify(Option.none())),
+										Effect.andThen(hooks.invalidConfig ?? Effect.void),
+									),
 							onSuccess: apply,
 						}),
 					)

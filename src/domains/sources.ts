@@ -1,4 +1,4 @@
-import { Effect, Option, Ref, Schema, Stream } from 'effect'
+import { Effect, Option, Record, Ref, Schema, Stream } from 'effect'
 import type { Source } from '../config.ts'
 import { Device } from '../device.ts'
 import { Domain, Field } from '../module-api/index.ts'
@@ -9,6 +9,13 @@ export const discovery = Domain.define({
 	variables: Schema.Struct({}),
 	actions: { requestSources: { name: 'Request sources', options: Schema.Struct({}) } },
 	feedbacks: {},
+	presets: () => ({
+		requestSources: {
+			name: 'Request sources',
+			text: 'Request\nsources',
+			press: { id: 'requestSources', options: {} },
+		},
+	}),
 	handlers: Effect.fn('Discovery.handlers')(function* () {
 		const device = yield* Device
 		return { actions: { requestSources: () => device.requestSources }, feedbacks: {} }
@@ -17,38 +24,36 @@ export const discovery = Domain.define({
 
 // The router supplies the IDs and names. Renaming an input must not invalidate saved buttons.
 function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<Source['id']>>) {
+	const sourceKey = (source: Source): `source_${number}` => `source_${source.id}`
+	const byVariable = Record.fromIterableBy(choices, sourceKey)
+	const labels = Record.map(byVariable, ({ id }) => Schema.String.annotate({ title: `Source ${id}` }))
 	const options = Schema.Struct({
 		source: Field.dropdown({ label: 'Source', choices, default: choices[0].id }),
 	})
 	return Domain.define({
 		name: 'Sources',
-		variables: Schema.Struct({
-			selectedSource: Schema.String.annotate({ title: 'Selected source' }),
-			...Object.fromEntries(
-				choices.map(({ id }) => [`source_${id}`, Schema.String.annotate({ title: `Source ${id}` })]),
-			),
-		}),
+		variables: Schema.Struct(
+			Record.set(labels, 'selectedSource', Schema.String.annotate({ title: 'Selected source' })),
+		),
 		actions: { selectSource: { name: 'Select source', options } },
 		feedbacks: { sourceSelected: { name: 'Source selected', options, style: { bgcolor: 0x2657ad } } },
-		presets: () =>
-			Object.fromEntries(
-				choices.map(({ id, label }) => [
-					`select_${id}`,
-					{
-						name: label,
-						text: label,
-						press: { id: 'selectSource' as const, options: { source: id } },
-						when: { id: 'sourceSelected' as const, options: { source: id } },
-					},
-				]),
-			),
+		presets: (variable) =>
+			Record.fromIterableWith(choices, (source) => [
+				`select_${source.id}`,
+				{
+					name: source.label,
+					text: variable(sourceKey(source)),
+					press: { id: 'selectSource' as const, options: { source: source.id } },
+					when: { id: 'sourceSelected' as const, options: { source: source.id } },
+				},
+			]),
 		handlers: ({ api, publish }) => {
 			const refresh = Effect.gen(function* () {
 				const current = yield* Ref.get(selected)
 				const active = choices.find(({ id }) => Option.contains(current, id))
 				yield* publish({
 					selectedSource: active?.label ?? '',
-					...Object.fromEntries(choices.map(({ id, label }) => [`source_${id}`, label])),
+					...Record.map(byVariable, ({ label }) => label),
 				})
 				yield* api.checkFeedbacks('sourceSelected')
 			})

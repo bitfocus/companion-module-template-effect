@@ -12,6 +12,7 @@ import {
 	Semaphore,
 } from 'effect'
 import { Socket } from 'effect/socket'
+import type { Settings } from './settings.ts'
 import { ModuleStatus } from './module-status.ts'
 import { ModuleApi, Status } from './module-api.ts'
 
@@ -237,4 +238,20 @@ const make = Effect.fn('Connection.make')(function* <R = never>(options?: {
 	return { stop, replace }
 })
 
-export const Connection = { make }
+const mount = Effect.fn('Connection.mount')(function* <C, R = never>(
+	settings: Settings<C>,
+	options: {
+		readonly session: (config: C) => Option.Option<Session>
+		readonly whileConnected?: Effect.Effect<void, ConnectionError, R | Scope.Scope>
+	},
+) {
+	const supervisor = yield* make(options)
+	const configure = (config: C) => supervisor.replace(options.session(config))
+	yield* settings.onConfigure(Option.match({ onNone: () => supervisor.stop, onSome: configure }))
+	const current = yield* settings.get
+	if (Option.isSome(current)) {
+		yield* configure(current.value)
+	}
+})
+
+export const Connection = { make, mount }

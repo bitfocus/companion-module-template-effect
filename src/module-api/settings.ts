@@ -1,4 +1,16 @@
-import { Context, Effect, Equal, Option, Predicate, Result, Schema, Stream, Struct, SubscriptionRef } from 'effect'
+import {
+	Context,
+	Effect,
+	Equal,
+	Option,
+	Predicate,
+	Result,
+	Schema,
+	type Scope,
+	Stream,
+	Struct,
+	SubscriptionRef,
+} from 'effect'
 import { configFields, type Form } from './fields.ts'
 import { ModuleApi } from './module-api.ts'
 
@@ -15,11 +27,28 @@ export const currentConfig = <F extends Schema.Struct.Fields>(fields: F) =>
 export const generateConfig = <S extends Form>(config: ConfigEffect<S>, current: Option.Option<S['Type']>) =>
 	Effect.provideService(config, CurrentConfig, current)
 
+type Configure<C> = (config: Option.Option<C>) => Effect.Effect<void>
+
 export interface Settings<C> {
+	// Host submissions include invalid settings and explicit retries with the same values.
+	readonly onConfigure: (listener: Configure<C>) => Effect.Effect<void, never, Scope.Scope>
 	readonly get: Effect.Effect<Option.Option<C>>
 	readonly changes: Stream.Stream<C>
 	readonly update: (change: (current: C) => C) => Effect.Effect<void, Schema.SchemaError>
 }
+
+// The key carries the form definition. Each instance provides its own live settings.
+export function configValues<S extends Form>(schema: ConfigEffect<S>) {
+	return class ConfigValues extends Context.Service<ConfigValues, Settings<S['Type']>>()('companion/ConfigValues') {
+		static readonly schema = schema
+	}
+}
+
+export type ConfigSource<S extends Form> = ConfigEffect<S> | ReturnType<typeof configValues<S>>
+export type ConfigDependency<S extends Form> = ReturnType<typeof configValues<S>>['Identifier']
+
+export const resolveConfig = <S extends Form>(source: ConfigSource<S>) =>
+	'schema' in source ? source : configValues(source)
 
 // Keep the last valid snapshot for schema generation even when a bad edit
 // suspends the connection and blocks device writes.
@@ -99,7 +128,15 @@ export const makeSettings = Effect.fn('Module.settings')(function* <S extends Fo
 				return Option.some({ lastValid: Option.some(next), active: true })
 			}),
 		)
+	const listeners = new Set<Configure<C>>()
+	const notify = (config: Option.Option<C>) =>
+		Effect.forEach(listeners, (listener) => listener(config), { discard: true })
 	const settings: Settings<C> = {
+		onConfigure: (listener) =>
+			Effect.acquireRelease(
+				Effect.sync(() => listeners.add(listener)),
+				() => Effect.sync(() => listeners.delete(listener)),
+			).pipe(Effect.asVoid),
 		get: SubscriptionRef.get(ref).pipe(Effect.map(activeConfig)),
 		changes: SubscriptionRef.changes(ref).pipe(
 			Stream.map(activeConfig),
@@ -108,5 +145,5 @@ export const makeSettings = Effect.fn('Module.settings')(function* <S extends Fo
 		),
 		update,
 	}
-	return { settings, accept }
+	return { settings, accept, notify }
 })

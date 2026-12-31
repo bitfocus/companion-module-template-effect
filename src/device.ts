@@ -1,6 +1,6 @@
 import { Context, Effect, Layer, Option, PubSub, Schema, Stream } from 'effect'
-import { webSocketClient, type ConnectionError, type Session, type Settings } from './module-api/index.ts'
-import { type BaseConfig, Discovery, amountRange, sourceChoices, type Source } from './config.ts'
+import { webSocketClient, type ConnectionError, type Session } from './module-api/index.ts'
+import { type BaseConfig, ConfigValues, Discovery, amountRange, sourceChoices, type Source } from './config.ts'
 
 const Increment = Schema.Struct({
 	amount: Schema.Int.check(Schema.isBetween({ minimum: amountRange.min, maximum: amountRange.max })),
@@ -20,7 +20,8 @@ export class Device extends Context.Service<
 		readonly session: (config: BaseConfig) => Option.Option<Session>
 	}
 >()('example/Device') {
-	static readonly make = Effect.fn('Device.make')(function* (settings: Settings<BaseConfig>) {
+	static readonly make = Effect.gen(function* () {
+		const settings = yield* ConfigValues
 		const events = yield* Effect.acquireRelease(PubSub.bounded<Increment>(256), PubSub.shutdown)
 		const client = yield* webSocketClient({
 			incoming: Packet,
@@ -42,5 +43,5 @@ export class Device extends Context.Service<
 			session: ({ url }) => Option.map(url, client.session),
 		})
 	})
-	static readonly layer = (settings: Settings<BaseConfig>) => Layer.effect(this, this.make(settings))
+	static readonly layer = Layer.effect(this, this.make)
 }

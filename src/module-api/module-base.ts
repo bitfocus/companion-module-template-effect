@@ -14,7 +14,6 @@ import {
 import { ModuleApi, Status } from './module-api.ts'
 import { ModuleStatus } from './module-status.ts'
 
-const configSource = Symbol('config')
 type Program<A = void> = Effect.Effect<A, never, ModuleApi | ModuleStatus>
 export interface Lifecycle<C> {
 	readonly init?: (config: C, isFirstInit: boolean) => Program
@@ -49,7 +48,7 @@ export class ModuleBase extends Context.Service<
 		return Layer.effect(
 			this,
 			Effect.gen(function* () {
-				const status = yield* ModuleStatus
+				const badConfig = yield* ModuleStatus.create(Status.BadConfig)
 				const ref = state ?? (yield* makeSettingsState<C>())
 				const { settings, accept, notify } = yield* makeSettings(ConfigValues.schema, ref)
 				const domains = yield* DomainRegistry.make
@@ -75,7 +74,7 @@ export class ModuleBase extends Context.Service<
 					yield* hooks.configure?.(next) ?? Effect.void
 					yield* notify(Option.some(next))
 					yield* domains.refreshLabel
-					yield* status.clear(configSource)
+					yield* badConfig.clear
 					pendingInit = undefined
 				})
 				const configure = Effect.fn('ModuleBase.configure')(function* (input: unknown, firstInit?: boolean) {
@@ -85,8 +84,8 @@ export class ModuleBase extends Context.Service<
 					yield* accept(input).pipe(
 						Effect.matchEffect({
 							onFailure: () =>
-								status
-									.set(configSource, Status.BadConfig, 'Check the connection settings.')
+								badConfig
+									.set('Check the connection settings.')
 									.pipe(
 										Effect.andThen(notify(Option.none())),
 										Effect.andThen(hooks.invalidConfig ?? Effect.void),

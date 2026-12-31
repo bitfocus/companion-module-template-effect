@@ -9,7 +9,7 @@ Use Node 26 and the Yarn version pinned in the package. Run `yarn check`, `yarn 
 - Use `Context.Service` with an explicit shape. Acquire dependencies once in a static make effect and expose a layer. Supply shared services at the module level. Keep pure calculations as functions.
 - Use named `Effect.fn` operations for reusable programs. Read dependencies with `yield*`, or use `Service.use` for a single call at a boundary. Use branded identifiers, tagged errors and exhaustive matching where appropriate.
 - Validate external input before mutation. Publish variables and refresh the affected feedbacks after successful changes. Preserve ordering across concurrent actions.
-- Use native Effect logging with annotations and spans. Keep secrets redacted. Use Effect durations, scoped fibers, typed retries and scoped acquisition and release. Share device services across domains. Acquire a supervisor for each independently managed connection. Use named `ModuleStatus` reports for warnings and failures. Clear a report when its condition resolves.
+- Use native Effect logging with annotations and spans. Keep secrets redacted. Use Effect durations, scoped fibers, typed retries and scoped acquisition and release. Share device services across domains. Acquire a supervisor for each independently managed connection. Report a warning or failure with `ModuleStatus.create(Status.X)` in the scope it belongs to. Call `set(message)` when the condition starts and `clear` when it resolves. It clears itself when the scope closes. Use `ModuleStatus.track` for something that moves between statuses.
 - Append synchronous upgrade effects to `src/upgrades.ts`. Keep published indices stable. Migrations can read `UpgradeInput` and must run without live services.
 
 ## Tests

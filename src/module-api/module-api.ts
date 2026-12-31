@@ -14,7 +14,7 @@ import { companionLogger } from './logger.ts'
 import { Network } from './network.ts'
 import { Color, Escape } from './utilities.ts'
 import { variableCommands } from './variables.ts'
-import { ModuleStatus } from './module-status.ts'
+import { ModuleStatus, type StatusTracker } from './module-status.ts'
 import { Json } from './json.ts'
 import { sharedUdpSocket } from './udp.ts'
 
@@ -105,13 +105,13 @@ export class ModuleApi extends Context.Service<ModuleApi, ModuleCommands>()('com
 	static layer(host: Host, run: Run) {
 		return Layer.effect(
 			this,
-			Effect.map(ModuleStatus, (status) => this.commands(host, run, status)),
+			Effect.map(ModuleStatus.track, (status) => this.commands(host, run, status)),
 		).pipe(
 			Layer.provideMerge(ModuleStatus.layer((code, message) => host.updateStatus(code, message))),
 			Layer.merge(companionLogger(host)),
 		)
 	}
-	private static commands(host: Host, run: Run, status: ModuleStatus['Service']): ModuleCommands {
+	private static commands(host: Host, run: Run, status: StatusTracker): ModuleCommands {
 		return {
 			id: Effect.sync(() => host.id),
 			label: Effect.sync(() => host.label),
@@ -125,7 +125,7 @@ export class ModuleApi extends Context.Service<ModuleApi, ModuleCommands>()('com
 			color: Color,
 			escape: Escape,
 			log: (level, message) => log[level](message),
-			updateStatus: (code, message) => status.set('module', code, message ?? undefined),
+			updateStatus: (code, message) => status.set(code, message ?? undefined),
 			saveConfig: saveConfig(host),
 			...variableCommands(host),
 			getVariableValue: (id) => Effect.sync(() => Option.fromUndefinedOr(host.getVariableValue(id))),

@@ -92,7 +92,25 @@ device.send({ command: 'requestSources' }) // an Effect
 - A domain inside `whileConnected` can read `yield* CurrentConnection` to see which URL it belongs to. Mounting that domain anywhere else is a type error.
 - For another text protocol, implement `Transport` and pass `device.session(transport)` to `Connection.mount`. Select every setting the session depends on, including credentials. A change to any of them reconnects.
 
-The [supervisor](src/module-api/connection.ts) retries transient failures with exponential backoff and jitter. Authentication and configuration failures wait for settings to be reapplied. Use [ModuleStatus](src/module-api/module-status.ts) to set and clear named warnings independently. Native Effect logs go to Companion.
+The [supervisor](src/module-api/connection.ts) retries transient failures with exponential backoff and jitter. Authentication and configuration failures wait for settings to be reapplied. Native Effect logs go to Companion.
+
+### Report a status
+
+Create a [ModuleStatus](src/module-api/module-status.ts) in a domain or service, then set and clear it as the condition changes.
+
+```ts
+handlers: Effect.fn('Inputs.handlers')(function* () {
+	const lowSignal = yield* ModuleStatus.create(Status.UnknownWarning)
+
+	yield* lowSignal.set('Input 3 has no signal')
+	yield* lowSignal.clear
+	// ...
+})
+```
+
+- It clears itself when the scope that created it closes. In a `whileConnected` domain, that is on disconnect.
+- Each one is independent. Companion shows the most severe status that is currently set.
+- For something that moves between statuses, use `yield* ModuleStatus.track` and `set(status, message)`.
 
 ### Add a domain
 

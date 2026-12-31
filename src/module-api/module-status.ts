@@ -1,5 +1,5 @@
 import { InstanceStatus as Status } from '@companion-module/base'
-import { Context, Effect, Equal, Layer, Option, Predicate, Stream, SubscriptionRef } from 'effect'
+import { Context, Effect, Equal, Layer, Option, Predicate, type Scope, Stream, SubscriptionRef } from 'effect'
 
 export interface StatusReport {
 	readonly status: Status
@@ -18,23 +18,35 @@ const priority = {
 	[Status.BadConfig]: 8,
 } satisfies Record<Status, number>
 
-type Source = string | symbol
+// One condition that is either reported or not.
+export interface StatusItem {
+	readonly set: (message?: string) => Effect.Effect<void>
+	readonly clear: Effect.Effect<void>
+}
+
+// One thing that moves between statuses, such as a connection.
+export interface StatusTracker {
+	readonly set: (status: Status, message?: string) => Effect.Effect<void>
+	readonly clear: Effect.Effect<void>
+}
+
 type Publish = (status: Status, message?: string) => void
 
 export class ModuleStatus extends Context.Service<
 	ModuleStatus,
 	{
-		readonly set: (source: Source, status: Status, message?: string) => Effect.Effect<void>
-		readonly clear: (source: Source) => Effect.Effect<void>
+		// Both start silent, and clear themselves when the scope that created them closes.
+		readonly create: (status: Status) => Effect.Effect<StatusItem, never, Scope.Scope>
+		readonly track: Effect.Effect<StatusTracker, never, Scope.Scope>
 		readonly get: Effect.Effect<Option.Option<StatusReport>>
 		readonly changes: Stream.Stream<StatusReport>
 	}
 >()('companion/ModuleStatus') {
 	static readonly make = Effect.fn('ModuleStatus.make')(function* (publish: Publish) {
 		const current = yield* SubscriptionRef.make<StatusReport | undefined>(undefined)
-		let reports = new Map<Source, StatusReport>()
+		let reports = new Map<symbol, StatusReport>()
 		// Serialize the host write with the snapshot. A failed write can be retried.
-		const update = (source: Source, report?: StatusReport) =>
+		const update = (source: symbol, report?: StatusReport) =>
 			SubscriptionRef.updateSomeEffect(current, (previous) =>
 				Effect.sync(() => {
 					if (Equal.equals(reports.get(source), report)) {
@@ -60,12 +72,29 @@ export class ModuleStatus extends Context.Service<
 					return changed ? Option.some(effective) : Option.none()
 				}),
 			)
+		const track = Effect.gen(function* () {
+			const source = Symbol('status')
+			const scope = yield* Effect.scope
+			const clear = update(source)
+			yield* Effect.addFinalizer(() => clear)
+			const set = (status: Status, message?: string) =>
+				Effect.suspend(() =>
+					// A callback can outlive its scope. It must not bring back a report nobody will clear.
+					Predicate.isTagged(scope.state, 'Closed')
+						? Effect.void
+						: update(source, message === undefined ? { status } : { status, message }),
+				)
+			return { set, clear }
+		})
 		return ModuleStatus.of({
-			set: (source, status, message) => update(source, message === undefined ? { status } : { status, message }),
-			clear: (source) => update(source),
+			create: (status) =>
+				Effect.map(track, ({ set, clear }) => ({ set: (message) => set(status, message), clear })),
+			track,
 			get: SubscriptionRef.get(current).pipe(Effect.map(Option.fromUndefinedOr)),
 			changes: SubscriptionRef.changes(current).pipe(Stream.filter(Predicate.isNotUndefined)),
 		})
 	})
+	static readonly create = (status: Status) => this.use((service) => service.create(status))
+	static readonly track = this.use((service) => service.track)
 	static readonly layer = (publish: Publish) => Layer.effect(this, this.make(publish))
 }

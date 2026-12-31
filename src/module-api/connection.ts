@@ -1,7 +1,7 @@
 import { Context, Duration, Effect, FiberHandle, Match, Option, Schedule, Schema, type Scope } from 'effect'
 import { Socket } from 'effect/socket'
 import type { Selection } from './settings.ts'
-import { ModuleStatus } from './module-status.ts'
+import { ModuleStatus, type StatusTracker } from './module-status.ts'
 import { ModuleApi, Status } from './module-api.ts'
 
 export class ConnectionError extends Schema.TaggedError<ConnectionError, { readonly brand: unique symbol }>()(
@@ -87,13 +87,12 @@ const retry = Schedule.min([Schedule.exponential(Duration.millis(500)), Schedule
 // Each attempt owns its socket. Release it before sleeping or opening the next one.
 export const supervise = Effect.fn('Connection.supervise')(function* <R = never>(
 	session: Session,
-	source = Symbol('connection'),
+	status: StatusTracker,
 	whileConnected?: WhileConnected<R>,
 ) {
-	const status = yield* ModuleStatus
 	const attempt = Effect.gen(function* () {
 		yield* Effect.logDebug('Opening connection')
-		yield* status.set(source, Status.Connecting)
+		yield* status.set(Status.Connecting)
 		const { listen } = yield* session.open.pipe(
 			Effect.timeoutOrElse({
 				duration: Duration.seconds(10),
@@ -103,7 +102,7 @@ export const supervise = Effect.fn('Connection.supervise')(function* <R = never>
 		if (whileConnected) {
 			yield* whileConnected.pipe(Effect.provideService(CurrentConnection, { key: session.key }))
 		}
-		yield* status.set(source, Status.Ok)
+		yield* status.set(Status.Ok)
 		yield* Effect.logInfo('Connected')
 		const [elapsed, failure] = yield* listen.pipe(
 			Effect.match({
@@ -115,7 +114,7 @@ export const supervise = Effect.fn('Connection.supervise')(function* <R = never>
 		// A stable session earns one immediate reconnect and a fresh retry schedule.
 		if (failure.kind === 'transient' && Duration.isGreaterThanOrEqualTo(elapsed, Duration.seconds(30))) {
 			yield* Effect.logWarning('Disconnected, reconnecting')
-			yield* status.set(source, Status.Disconnected, failure.message)
+			yield* status.set(Status.Disconnected, failure.message)
 			return
 		}
 		return yield* failure
@@ -128,7 +127,6 @@ export const supervise = Effect.fn('Connection.supervise')(function* <R = never>
 		),
 		Effect.tapError((error) =>
 			status.set(
-				source,
 				error.kind === 'authentication'
 					? Status.AuthenticationFailure
 					: error.kind === 'configuration'
@@ -142,16 +140,14 @@ export const supervise = Effect.fn('Connection.supervise')(function* <R = never>
 		Effect.retry(retry),
 		Effect.forever,
 		Effect.catch((error) => Effect.logError(error.message)),
-		Effect.tapDefect(() => status.set(source, Status.ConnectionFailure, 'Unexpected connection error.')),
+		Effect.tapDefect(() => status.set(Status.ConnectionFailure, 'Unexpected connection error.')),
 	)
 })
 
 const make = Effect.fn('Connection.make')(function* <R = never>(options?: {
 	readonly whileConnected?: WhileConnected<R>
 }) {
-	const source = Symbol('connection')
-	const status = yield* ModuleStatus
-	yield* Effect.addFinalizer(() => status.clear(source))
+	const status = yield* ModuleStatus.track
 	const handle = yield* FiberHandle.make()
 	const dependencies = yield* Effect.context<
 		ModuleApi | ModuleStatus | Socket.WebSocketConstructor | Exclude<Exclude<R, CurrentConnection>, Scope.Scope>
@@ -164,7 +160,7 @@ const make = Effect.fn('Connection.make')(function* <R = never>(options?: {
 			}),
 		),
 	)
-	const stop = Effect.andThen(interrupt, status.clear(source))
+	const stop = Effect.andThen(interrupt, status.clear)
 	// A live session is kept while its identity stays equal. The address is the default identity.
 	const replace = Effect.fn('Connection.replace')(function* (
 		next: Option.Option<Session>,
@@ -178,10 +174,10 @@ const make = Effect.fn('Connection.make')(function* <R = never>(options?: {
 		}
 		yield* configure
 		if (Option.isNone(next)) {
-			yield* status.set(source, Status.Ok)
+			yield* status.set(Status.Ok)
 		} else if (!reuse) {
 			active = Option.some(identity)
-			const run = supervise(next.value, source, options?.whileConnected)
+			const run = supervise(next.value, status, options?.whileConnected)
 			yield* FiberHandle.run(handle, run.pipe(Effect.provideContext(dependencies)))
 		}
 	})

@@ -1,6 +1,6 @@
 import { Socket } from 'effect/socket'
 import { InstanceBase, type InstanceBaseOptions, type JsonObject } from '@companion-module/base'
-import { Effect, Layer, ManagedRuntime, type Scope, SubscriptionRef } from 'effect'
+import { Effect, Layer, ManagedRuntime, Predicate, type Scope, SubscriptionRef } from 'effect'
 import type { DomainRegistry } from './domain-registry.ts'
 import { configFields, type Form } from './fields.ts'
 import type { ModuleStatus } from './module-status.ts'
@@ -78,6 +78,12 @@ export function toCompanion<S extends Form>(spec: Definition<S, Runtime>) {
 				Effect.provide(this.#api),
 				Effect.runSync,
 			)
+		}
+		// Closing scopes clear their reports. A module that is shutting down must not look healthy.
+		override updateStatus(...report: Parameters<InstanceBase['updateStatus']>) {
+			if (!Predicate.isTagged(this.#runtime.scope.state, 'Closed')) {
+				super.updateStatus(...report)
+			}
 		}
 		destroy() {
 			return this.#runtime.dispose()

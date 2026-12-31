@@ -160,6 +160,15 @@ await test('destroy releases the runtime and prevents further updates', async (t
 	assert.equal(counter.values.count, 0)
 })
 
+await test('shutting down with invalid settings does not report a healthy module', async (t) => {
+	const counter = await connect(t, { target: 0 })
+	await counter.instance.destroy()
+	assert.deepEqual(
+		counter.host.updateStatus.mock.calls.map((call) => call.arguments[0]),
+		[InstanceStatus.BadConfig],
+	)
+})
+
 await test('an invalid initial target leaves actions inactive until a valid configuration arrives', async (t) => {
 	const counter = await connect(t, { target: 0 })
 	await counter.add(4)

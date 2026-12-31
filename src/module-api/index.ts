@@ -1,6 +1,6 @@
 export { Module } from './instance.ts'
 export { ModuleApi, Status } from './module-api.ts'
-export { ModuleStatus, type StatusReport } from './module-status.ts'
+export { ModuleStatus, type StatusItem, type StatusReport, type StatusTracker } from './module-status.ts'
 export { Field } from './fields.ts'
 export { Domain } from './domain.ts'
 export type { Definitions, Reaction } from './domain-registry.ts'

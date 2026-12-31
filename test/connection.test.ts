@@ -51,7 +51,7 @@ await test('a transient close releases resources before backing off, then a perm
 		}),
 	}
 	const program = Effect.gen(function* () {
-		const fiber = yield* Effect.forkChild(supervise(session), { startImmediately: true })
+		const fiber = yield* Effect.forkChild(supervise(session, yield* ModuleStatus.track), { startImmediately: true })
 		yield* TestClock.adjust(Duration.millis(380))
 		assert.deepEqual(events, ['open', 'close'])
 		yield* TestClock.adjust(Duration.seconds(1))
@@ -66,7 +66,7 @@ await test('a transient close releases resources before backing off, then a perm
 			Status.AuthenticationFailure,
 		])
 	})
-	await Effect.runPromise(program.pipe(Effect.provide(runtime(statuses))))
+	await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(runtime(statuses))))
 })
 
 await test('a stalled open times out, switching cancels retry, and scope closure interrupts listening', async () => {
@@ -795,7 +795,7 @@ await test(
 await test('supervisors report independently and recover to the outstanding discovery warning', async () => {
 	const statuses: Status[] = []
 	const program = Effect.gen(function* () {
-		const status = yield* ModuleStatus
+		const inventory = yield* ModuleStatus.create(Status.UnknownWarning)
 		const primary = yield* Connection.make()
 		const backup = yield* Connection.make()
 		const healthy = Option.some({ key: 'live', open: Effect.succeed({ listen: Effect.never }) })
@@ -803,7 +803,7 @@ await test('supervisors report independently and recover to the outstanding disc
 			key: 'denied',
 			open: Effect.fail(new ConnectionError({ kind: 'authentication', message: 'Denied' })),
 		})
-		yield* status.set('discovery', Status.UnknownWarning, 'Waiting for inventory')
+		yield* inventory.set('Waiting for inventory')
 		yield* primary.replace(failed)
 		yield* TestClock.adjust(Duration.millis(1))
 		assert.equal(statuses.at(-1), Status.AuthenticationFailure)
@@ -813,7 +813,7 @@ await test('supervisors report independently and recover to the outstanding disc
 		yield* primary.replace(healthy)
 		yield* TestClock.adjust(Duration.millis(1))
 		assert.equal(statuses.at(-1), Status.UnknownWarning)
-		yield* status.clear('discovery')
+		yield* inventory.clear
 		assert.equal(statuses.at(-1), Status.Ok)
 		yield* backup.stop
 		assert.deepEqual(statuses, [

@@ -240,19 +240,18 @@ await test('native Effect logs preserve severity, annotations, spans and redacti
 	const { Instance } = toCompanion({
 		config: Effect.succeed(Schema.Struct({})),
 		make: Effect.succeed({
-			http: () =>
-				Effect.gen(function* () {
-					yield* Effect.logTrace('trace')
-					yield* Effect.logDebug('debug')
-					yield* Effect.logInfo('online').pipe(
-						Effect.annotateLogs({ domain: 'example', secret: Redacted.make('do-not-print') }),
-						Effect.withLogSpan('connect'),
-					)
-					yield* Effect.logWarning('warn')
-					yield* Effect.logError('error')
-					yield* Effect.logFatal('fatal')
-					return { status: 200 }
-				}),
+			http: Effect.fn('Test.http')(function* () {
+				yield* Effect.logTrace('trace')
+				yield* Effect.logDebug('debug')
+				yield* Effect.logInfo('online').pipe(
+					Effect.annotateLogs({ domain: 'example', secret: Redacted.make('do-not-print') }),
+					Effect.withLogSpan('connect'),
+				)
+				yield* Effect.logWarning('warn')
+				yield* Effect.logError('error')
+				yield* Effect.logFatal('fatal')
+				return { status: 200 }
+			}),
 		}),
 	})
 	const host = {
@@ -312,17 +311,16 @@ await test('device updates change the next form, preserve secrets and reject inv
 		config,
 		make: (settings) =>
 			Effect.succeed({
-				init: () =>
-					Effect.gen(function* () {
-						const increment = settings.update((current) => ({
-							...current,
-							ports: (current.ports ?? 0) + 1,
-						}))
-						yield* Effect.all([increment, increment], { concurrency: 'unbounded' }).pipe(Effect.orDie)
-						yield* settings.update((current) => ({ ...current })).pipe(Effect.orDie)
-						assert.ok(yield* Effect.isFailure(settings.update((current) => ({ ...current, ports: -1 }))))
-						assert.equal(Option.getOrThrow(yield* settings.get).ports, 2)
-					}),
+				init: Effect.fn('Test.init')(function* () {
+					const increment = settings.update((current) => ({
+						...current,
+						ports: (current.ports ?? 0) + 1,
+					}))
+					yield* Effect.all([increment, increment], { concurrency: 'unbounded' }).pipe(Effect.orDie)
+					yield* settings.update((current) => ({ ...current })).pipe(Effect.orDie)
+					assert.ok(yield* Effect.isFailure(settings.update((current) => ({ ...current, ports: -1 }))))
+					assert.equal(Option.getOrThrow(yield* settings.get).ports, 2)
+				}),
 			}),
 	})
 	const instance = new Instance({ _isInstanceContext: true, id: 'device', label: 'Device', saveConfig })
@@ -360,17 +358,15 @@ await test('the generated port limit applies to the editor, host edits and modul
 		make: Effect.gen(function* () {
 			const settings = yield* ConfigValues
 			return {
-				init: () =>
-					Effect.gen(function* () {
-						yield* settings.update((current) => ({ ...current, ports: 4 })).pipe(Effect.orDie)
-						assert.ok(yield* Effect.isFailure(settings.update((current) => ({ ...current, input: 5 }))))
-					}),
+				init: Effect.fn('Test.init')(function* () {
+					yield* settings.update((current) => ({ ...current, ports: 4 })).pipe(Effect.orDie)
+					assert.ok(yield* Effect.isFailure(settings.update((current) => ({ ...current, input: 5 }))))
+				}),
 				invalidConfig: settings.update((current) => ({ ...current, ports: 64 })).pipe(Effect.orDie),
-				configure: () =>
-					Effect.gen(function* () {
-						const current = Option.getOrThrow(yield* settings.get)
-						accepted.push(current.input)
-					}),
+				configure: Effect.fn('Test.configure')(function* () {
+					const current = Option.getOrThrow(yield* settings.get)
+					accepted.push(current.input)
+				}),
 			}
 		}),
 	})

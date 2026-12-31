@@ -210,8 +210,8 @@ await test('closing a session fails blocked and queued writes without sending th
 
 await test('an inventory is saved only for the connection that sent it', async () => {
 	const saves: unknown[] = []
-	const save = (from: string) =>
-		Effect.gen(function* () {
+	const save = Effect.fn('Test.save')(
+		function* (from: string) {
 			const { settings, accept } = yield* makeSettings(BaseConfig, yield* makeSettingsState<BaseConfig>())
 			yield* accept({ url: 'ws://new' })
 			const inventory = '{"sources":[{"id":1,"label":"Camera"}]}'
@@ -228,7 +228,10 @@ await test('an inventory is saved only for the connection that sent it', async (
 			const { listen } = yield* session.open
 			yield* listen
 			yield* TestClock.adjust(Duration.millis(1))
-		}).pipe(withDomains, Effect.scoped)
+		},
+		withDomains,
+		Effect.scoped,
+	)
 	const api = testApi(
 		{
 			setActionDefinitions: () => Effect.void,
@@ -749,14 +752,13 @@ await test(
 				setFeedbackDefinitions: register,
 				setVariableDefinitions: register,
 				setPresetDefinitions: register,
-				setVariableValues: (next) =>
-					Effect.gen(function* () {
-						publications++
-						Object.assign(values, next)
-						if (values.count === 1026 && values.updates === 1025) {
-							yield* Deferred.succeed(drained, undefined)
-						}
-					}),
+				setVariableValues: Effect.fn('Test.setVariableValues')(function* (next) {
+					publications++
+					Object.assign(values, next)
+					if (values.count === 1026 && values.updates === 1025) {
+						yield* Deferred.succeed(drained, undefined)
+					}
+				}),
 			},
 			{
 				saveConfig() {

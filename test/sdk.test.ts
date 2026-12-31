@@ -94,21 +94,20 @@ await test('lifecycle effects access shared services, configuration, independent
 			make: Effect.gen(function* () {
 				const device = yield* Device
 				return {
-					init: (settings: Config, first: boolean) =>
-						Effect.gen(function* () {
-							const api = yield* ModuleApi
-							assert.equal(yield* api.id, 'one')
-							assert.equal((yield* api.instanceOptions).disableNewConfigLayout, true)
-							yield* api.setInstanceOptions({ disableVariableValidation: true })
-							assert.equal(Redacted.value(settings.key), 'abc')
-							yield* device.record('init ' + settings.port + ' ' + first)
-							yield* api
-								.saveConfig(yield* config)(settings, 'secrets')
-								.pipe(Effect.orDie)
-							yield* api
-								.saveConfig(yield* config)(settings, 'config')
-								.pipe(Effect.orDie)
-						}),
+					init: Effect.fn('Test.init')(function* (settings: Config, first: boolean) {
+						const api = yield* ModuleApi
+						assert.equal(yield* api.id, 'one')
+						assert.equal((yield* api.instanceOptions).disableNewConfigLayout, true)
+						yield* api.setInstanceOptions({ disableVariableValidation: true })
+						assert.equal(Redacted.value(settings.key), 'abc')
+						yield* device.record('init ' + settings.port + ' ' + first)
+						yield* api
+							.saveConfig(yield* config)(settings, 'secrets')
+							.pipe(Effect.orDie)
+						yield* api
+							.saveConfig(yield* config)(settings, 'config')
+							.pipe(Effect.orDie)
+					}),
 					configUpdated: (settings: Config) => device.record('update ' + settings.port),
 					http: ({ path }: { path: string }) => device.record(path).pipe(Effect.as({ status: 201 })),
 					recording: (active: boolean) => device.record('record ' + active),

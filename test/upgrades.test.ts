@@ -30,12 +30,11 @@ await test('the static upgrade fills only missing amounts and is safe to replay'
 
 await test('each script receives its own call inputs and runs only when requested', () => {
 	const calls: number[] = []
-	const step = (index: number): Upgrade =>
-		Effect.gen(function* () {
-			const { context, props } = yield* UpgradeInput
-			calls.push(index)
-			return { updatedConfig: props.config ?? context.currentConfig, updatedActions: [], updatedFeedbacks: [] }
-		})
+	const step = Effect.fn('Test.upgrade')(function* (index: number) {
+		const { context, props } = yield* UpgradeInput
+		calls.push(index)
+		return { updatedConfig: props.config ?? context.currentConfig, updatedActions: [], updatedFeedbacks: [] }
+	})
 
 	const scripts = [step(0), step(1)].map(toUpgradeScript)
 	assert.deepEqual(calls, [])

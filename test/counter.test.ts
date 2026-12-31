@@ -78,14 +78,13 @@ await test('a slow publication cannot be overtaken by a later button press', asy
 	const release = await Effect.runPromise(Deferred.make<void>())
 	const api = testApi({
 		...definitions,
-		setVariableValues: ({ count }) =>
-			Effect.gen(function* () {
-				assert.ok(typeof count === 'number')
-				if (count === 1) {
-					yield* Deferred.await(release)
-				}
-				published.push(count)
-			}),
+		setVariableValues: Effect.fn('Test.setVariableValues')(function* ({ count }) {
+			assert.ok(typeof count === 'number')
+			if (count === 1) {
+				yield* Deferred.await(release)
+			}
+			published.push(count)
+		}),
 	})
 
 	const program = Effect.gen(function* () {

@@ -1,31 +1,31 @@
 export { Module, toCompanion } from './instance.ts'
 export { ModuleApi, Status } from './module-api.ts'
-export { ModuleStatus, type StatusItem, type StatusReport, type StatusTracker } from './module-status.ts'
+export { ModuleStatus, type StatusItem, type StatusTracker } from './module-status.ts'
 export { Field } from './fields.ts'
 export { Domain, action, feedback, value, type Action, type DomainValue, type Feedback, type Value } from './domain.ts'
 export { variables, type Variables } from './domain-variables.ts'
 export { Send, type SendStrategy } from './send.ts'
 export type { Definitions, Reaction } from './domain-registry.ts'
 export { Upgrade, UpgradeInput } from './upgrades.ts'
-export {
-	Connection,
-	CurrentConnection,
-	webSocketTransport,
-	type Session,
-	type Transport,
-	type WebSocketTarget,
-} from './connection.ts'
+export { Connection, CurrentConnection, type Session, type Transport, type WebSocketTarget } from './connection.ts'
 export { ConnectionError } from './connection-error.ts'
-export { tcpTransport, type TcpTarget } from './tcp.ts'
+export type { TcpTarget } from './tcp.ts'
 export { Rpc, type HandshakeSession, type RpcClient, type SessionOptions } from './rpc.ts'
-export { ModuleBase, type HostHooks } from './module-base.ts'
+export type { HostHooks } from './module-base.ts'
 export { ActionContext, type ActionDefinition, type FeedbackDefinition } from './callbacks.ts'
 export type { ModuleCommands, RecordedAction, ActionDefinitions, FeedbackDefinitions } from './module-api.ts'
 export { Network, NetworkError, NetworkEvent } from './network.ts'
 export { UdpError } from './udp.ts'
-export { Color, Escape } from './utilities.ts'
+// Plain values and functions of the SDK.
 export {
 	Regex,
+	combineRgb,
+	splitRgb,
+	splitHex,
+	splitHsl,
+	splitHsv,
+	parseEscapeCharacters,
+	substituteEscapeCharacters,
 	ButtonGraphicsDecorationType,
 	ButtonGraphicsShowStatusIcons,
 	INTERNAL_PRESET_MIN_API_VERSION,

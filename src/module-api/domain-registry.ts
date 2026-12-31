@@ -3,7 +3,7 @@ import type {
 	CompanionPresetDefinitions,
 	CompanionPresetSection,
 } from '@companion-module/base'
-import { Cause, Context, Effect, Equal, Exit, Layer, Option, Predicate, Scope, Semaphore, Stream } from 'effect'
+import { Cause, Context, Effect, Equal, Exit, Option, Predicate, Scope, Semaphore, Stream } from 'effect'
 import type { ModuleStatus } from './module-status.ts'
 import { ModuleApi, type ActionDefinitions, type FeedbackDefinitions } from './module-api.ts'
 
@@ -33,7 +33,6 @@ export interface Installed {
 	readonly presets: (label: string) => Effect.Effect<CompanionPresetDefinitions>
 	readonly reactions?: readonly Reaction[]
 }
-type Build<R> = Effect.Effect<Installed, never, ModuleApi | ModuleStatus | Scope.Scope | R>
 type BuildSnapshot<R> = Effect.Effect<readonly Installed[], never, ModuleApi | ModuleStatus | Scope.Scope | R>
 export interface Dynamic<R> {
 	readonly changes: Stream.Stream<BuildSnapshot<R>, never, R>
@@ -84,23 +83,6 @@ const startReactions = Effect.fn('Domain.startReactions')(function* (
 		}
 	}
 })
-
-export function dynamic<A, R = never>(
-	changes: Stream.Stream<A, never, R>,
-	build: (snapshot: A) => Build<R> | readonly Build<R>[] | undefined,
-): Effect.Effect<Dynamic<R>> {
-	return Effect.succeed({
-		changes: changes.pipe(
-			Stream.changes,
-			Stream.map((value) =>
-				Effect.suspend(() => {
-					const next = build(value)
-					return Effect.all(Effect.isEffect(next) ? [next] : (next ?? []))
-				}),
-			),
-		),
-	})
-}
 
 export class DomainRegistry extends Context.Service<
 	DomainRegistry,
@@ -233,7 +215,6 @@ export class DomainRegistry extends Context.Service<
 		}).pipe(Semaphore.withPermit(lock))
 		return DomainRegistry.of({ refreshLabel, mount })
 	})
-	static readonly layer = Layer.effect(this, this.make)
 }
 
 const presets = Effect.fn('Domain.sections')(function* (domains: readonly Installed[], label: string) {

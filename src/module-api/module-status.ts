@@ -1,7 +1,7 @@
 import { InstanceStatus as Status } from '@companion-module/base'
-import { Context, Effect, Equal, Layer, Option, Predicate, type Scope, Stream, SubscriptionRef } from 'effect'
+import { Context, Effect, Equal, Layer, Predicate, type Scope } from 'effect'
 
-export interface StatusReport {
+interface StatusReport {
 	readonly status: Status
 	readonly message?: string
 }
@@ -40,47 +40,37 @@ export class ModuleStatus extends Context.Service<
 		readonly track: Effect.Effect<StatusTracker, never, Scope.Scope>
 		// Publish the current state even if nothing has been reported, so a healthy module says so.
 		readonly ready: Effect.Effect<void>
-		readonly get: Effect.Effect<Option.Option<StatusReport>>
-		readonly changes: Stream.Stream<StatusReport>
 	}
 >()('companion/ModuleStatus') {
-	static readonly make = Effect.fn('ModuleStatus.make')(function* (publish: Publish) {
-		const current = yield* SubscriptionRef.make<StatusReport | undefined>(undefined)
+	static readonly make = (publish: Publish) => {
 		let reports = new Map<symbol, StatusReport>()
-		// Serialize the host write with the snapshot. A failed write can be retried.
-		const publishNext = (change: () => Map<symbol, StatusReport> | undefined) =>
-			SubscriptionRef.updateSomeEffect(current, (previous) =>
-				Effect.sync(() => {
-					const next = change()
-					if (!next) {
-						return Option.none()
-					}
-					// At equal priority the most recently changed source wins.
-					let effective: StatusReport = { status: Status.Ok }
-					for (const candidate of next.values()) {
-						if (priority[candidate.status] >= priority[effective.status]) {
-							effective = candidate
-						}
-					}
-					const changed = !Equal.equals(previous, effective)
-					if (changed) {
-						publish(effective.status, effective.message)
-					}
-					reports = next
-					return changed ? Option.some(effective) : Option.none()
-				}),
-			)
+		let published: StatusReport | undefined
+		// Nothing is remembered until the host has accepted it, so a failed write can be retried.
+		const apply = (next: Map<symbol, StatusReport>) => {
+			// At equal priority the most recently changed source wins.
+			let effective: StatusReport = { status: Status.Ok }
+			for (const candidate of next.values()) {
+				if (priority[candidate.status] >= priority[effective.status]) {
+					effective = candidate
+				}
+			}
+			if (!Equal.equals(published, effective)) {
+				publish(effective.status, effective.message)
+				published = effective
+			}
+			reports = next
+		}
 		const update = (source: symbol, report?: StatusReport) =>
-			publishNext(() => {
+			Effect.sync(() => {
 				if (Equal.equals(reports.get(source), report)) {
-					return undefined
+					return
 				}
 				const next = new Map(reports)
 				next.delete(source)
 				if (report) {
 					next.set(source, report)
 				}
-				return next
+				apply(next)
 			})
 		const track = Effect.gen(function* () {
 			const source = Symbol('status')
@@ -100,12 +90,10 @@ export class ModuleStatus extends Context.Service<
 			create: (status) =>
 				Effect.map(track, ({ set, clear }) => ({ set: (message) => set(status, message), clear })),
 			track,
-			ready: publishNext(() => reports),
-			get: SubscriptionRef.get(current).pipe(Effect.map(Option.fromUndefinedOr)),
-			changes: SubscriptionRef.changes(current).pipe(Stream.filter(Predicate.isNotUndefined)),
+			ready: Effect.sync(() => apply(reports)),
 		})
-	})
+	}
 	static readonly create = (status: Status) => this.use((service) => service.create(status))
 	static readonly track = this.use((service) => service.track)
-	static readonly layer = (publish: Publish) => Layer.effect(this, this.make(publish))
+	static readonly layer = (publish: Publish) => Layer.sync(this, () => this.make(publish))
 }

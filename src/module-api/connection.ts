@@ -309,7 +309,6 @@ const mount = Effect.fn('Connection.mount')(function* <A, R = never>(
 	options: {
 		readonly session: (selected: A) => Option.Option<Session>
 		readonly whileConnected?: WhileConnected<R>
-		readonly setupWarning?: Duration.Duration
 	},
 ) {
 	const supervisor = yield* makeSupervisor(options)
@@ -354,8 +353,6 @@ interface ConnectOptions<Target, Input, Output, H, R, D, C> {
 	readonly handshakeTimeout?: Duration.Duration
 	// Runs before the first message is delivered, so it must return. Use Effect.forkScoped for the rest.
 	readonly whileConnected?: WhileConnected<R>
-	// When to warn that whileConnected has not returned. Defaults to 5 seconds.
-	readonly setupWarning?: Duration.Duration
 }
 
 // Inside Effect.all, TypeScript would infer an unused parameter as any and hide missing services.
@@ -371,7 +368,7 @@ const connector = <Base>(name: string, transport: (target: Base) => Transport): 
 		connectTo,
 		handshake,
 		handshakeTimeout,
-		...options
+		whileConnected,
 	}: ConnectOptions<Target, Input, Output, H, R, D, C>) {
 		const device = yield* client
 		const services = yield* Effect.context<H>()
@@ -383,7 +380,7 @@ const connector = <Base>(name: string, transport: (target: Base) => Transport): 
 					handshakeTimeout,
 				}),
 			),
-			...options,
+			whileConnected,
 		})
 	})
 

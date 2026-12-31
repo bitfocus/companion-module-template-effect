@@ -5,6 +5,7 @@ import { testApi } from './api.ts'
 import ModuleInstance from '../src/entrypoint.ts'
 import { InstanceBase } from '@companion-module/base'
 import { toCompanion } from '../src/module-api/instance.ts'
+import { Json } from '../src/module-api/json.ts'
 import {
 	ConnectionError,
 	Domain,
@@ -43,7 +44,7 @@ await test('the schema drives form defaults and secret storage', async (t) => {
 				assert.ok(Object.hasOwn(api, key), `Missing command ${key}`)
 			}
 		}
-		const decode = api.json.decode(Config)
+		const decode = Json.decode(Config)
 		const config = yield* decode({ token: 'private' })
 		assert.ok(Redacted.isRedacted(config.token))
 		assert.equal(config.url, '')

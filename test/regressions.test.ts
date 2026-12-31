@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict'
-import { once } from 'node:events'
-import { createServer, type Socket } from 'node:net'
-import { test, type TestContext } from 'node:test'
+import { test } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
 import { Duration, Effect, Option, Schema, SchemaTransformation, Stream, SubscriptionRef } from 'effect'
-import { WebSocketServer, type WebSocket } from 'ws'
-import type ModuleInstance from '../src/entrypoint.ts'
+import type { WebSocket } from 'ws'
 import {
 	Connection,
 	ConnectionError,
@@ -17,7 +14,9 @@ import {
 	action,
 	variables,
 } from '../src/module-api/index.ts'
+import { makeSupervisor, webSocketTransport } from '../src/module-api/connection.ts'
 import { toCompanion, type Runtime } from '../src/module-api/instance.ts'
+import { startModule, tcpServer, until, webSocketServer } from './harness.ts'
 
 const Port = Module.configValues(
 	Effect.succeed(
@@ -34,42 +33,6 @@ class Device extends Rpc.Service<Device>()('test/Device', {
 	outgoing: Schema.String,
 }) {}
 
-async function until(check: () => boolean, attempts = 300) {
-	for (let attempt = 0; attempt < attempts && !check(); attempt++) {
-		await wait(10)
-	}
-	assert.ok(check(), 'Timed out')
-}
-
-type Host = InstanceType<typeof ModuleInstance>
-type App = {
-	Instance: new (
-		internal: unknown,
-	) => Pick<Host, 'init' | 'configUpdated' | 'destroy' | 'getConfigFields' | 'handleStartStopRecordActions' | 'log'>
-}
-function start(t: TestContext, { Instance }: App, values: Record<string, unknown> = {}) {
-	const statuses: unknown[][] = []
-	const logs: string[] = []
-	const saved: unknown[] = []
-	const actions: Record<string, { callback: (event: object, context: object) => Promise<unknown> }> = {}
-	const instance = new Instance({
-		_isInstanceContext: true,
-		id: 'one',
-		label: 'demo',
-		saveConfig: (config: unknown) => saved.push(config),
-		setActionDefinitions: (next: typeof actions) => Object.assign(actions, next),
-		setFeedbackDefinitions() {},
-		setVariableDefinitions() {},
-		setVariableValues: (next: object) => Object.assign(values, next),
-		setPresetDefinitions() {},
-		updateStatus: (...report: unknown[]) => statuses.push(report),
-	})
-	t.after(() => instance.destroy())
-	t.mock.method(instance, 'log', (level: string, message: string) => logs.push(level + ' ' + message))
-	const press = (id: string) => actions[id].callback({ actionId: id, options: {}, id: 'a', controlId: 'b' }, {})
-	return { instance, statuses, logs, saved, press }
-}
-
 type Use = Effect.Effect<void, never, Runtime | Device | (typeof Port)['Identifier']>
 const withDevice = (use: Use) => toCompanion({ config: Port, make: use.pipe(Device.provide) })
 const address = Effect.map(Port, (settings) => settings.select(({ host, port }) => Option.some(`ws://${host}:${port}`)))
@@ -78,25 +41,6 @@ const collect = <A>(stream: Stream.Stream<A>, into: A[]) =>
 		Stream.runForEach((item) => Effect.sync(() => into.push(item))),
 		Effect.forkScoped({ startImmediately: true }),
 	)
-
-async function serve(t: TestContext, onConnection: (socket: WebSocket) => void) {
-	const server = new WebSocketServer({ port: 0, host: '127.0.0.1' })
-	let connections = 0
-	server.on('connection', (socket) => {
-		connections++
-		onConnection(socket)
-	})
-	await once(server, 'listening')
-	t.after(() => {
-		for (const client of server.clients) {
-			client.terminate()
-		}
-		server.close()
-	})
-	const bound = server.address()
-	assert.ok(bound && typeof bound === 'object')
-	return { port: bound.port, connections: () => connections }
-}
 
 await test('a saved choice from a discovered list survives a restart, and both can be saved together', async (t) => {
 	const inputs = Field.stored(Schema.Array(Schema.String))
@@ -115,7 +59,7 @@ await test('a saved choice from a discovered list survives a restart, and both c
 		}),
 	)
 	let update: Effect.Effect<void, Schema.SchemaError> = Effect.void
-	const { instance, statuses, saved } = start(
+	const { instance, statuses, saved } = startModule(
 		t,
 		toCompanion({
 			config: Settings,
@@ -138,31 +82,30 @@ await test('a saved choice from a discovered list survives a restart, and both c
 })
 
 await test('long-running work in whileConnected is called out, and does not hide a lost connection', async (t) => {
-	const { port, connections } = await serve(t, (socket) => {
+	const { port, connections } = await webSocketServer(t, (socket) => {
 		void wait(1000).then(() => socket.close())
 	})
-	const { instance, statuses, logs } = start(
+	const { instance, statuses, logs } = startModule(
 		t,
 		withDevice(
 			Effect.gen(function* () {
 				const device = yield* Device
-				yield* Connection.webSocket({
-					client: Device,
-					connectTo: address,
-					setupWarning: Duration.millis(50),
+				const connection = yield* makeSupervisor({
 					whileConnected: device.receive(Level).pipe(Stream.runDrain),
+					setupWarning: Duration.millis(50),
 				})
+				yield* connection.replace(Option.some(device.session(webSocketTransport(`ws://127.0.0.1:${port}`))))
 			}),
 		),
 	)
-	await instance.init({ port }, true)
+	await instance.init({}, true)
 	await until(() => connections() > 1)
 	assert.ok(logs.some((line) => line.startsWith('warn') && line.includes('whileConnected')))
 	assert.equal(statuses[1][0], Status.ConnectionFailure)
 })
 
 await test('a request made while mounting survives a large state dump', async (t) => {
-	const { port } = await serve(t, (socket) =>
+	const { port } = await webSocketServer(t, (socket) =>
 		socket.on('message', () => {
 			for (let level = 0; level < 6000; level++) {
 				socket.send(JSON.stringify({ level }))
@@ -171,7 +114,7 @@ await test('a request made while mounting survives a large state dump', async (t
 		}),
 	)
 	const events: string[] = []
-	const { instance } = start(
+	const { instance } = startModule(
 		t,
 		withDevice(
 			Effect.gen(function* () {
@@ -194,10 +137,10 @@ await test('a request made while mounting survives a large state dump', async (t
 })
 
 await test('a login refused with a close code fails at once with the reason', async (t) => {
-	const { port, connections } = await serve(t, (socket) => {
+	const { port, connections } = await webSocketServer(t, (socket) => {
 		socket.on('message', () => socket.close(4401, 'bad password'))
 	})
-	const { instance, statuses } = start(
+	const { instance, statuses } = startModule(
 		t,
 		withDevice(
 			Connection.webSocket({
@@ -216,7 +159,7 @@ await test('a login refused with a close code fails at once with the reason', as
 })
 
 await test('an unusable address is a configuration error that stays out of the log', async (t) => {
-	const { instance, statuses, logs } = start(
+	const { instance, statuses, logs } = startModule(
 		t,
 		withDevice(
 			Connection.webSocket({
@@ -232,14 +175,17 @@ await test('an unusable address is a configuration error that stays out of the l
 })
 
 await test('a refused WebSocket connection says why', async (t) => {
-	const { instance, statuses } = start(t, withDevice(Connection.webSocket({ client: Device, connectTo: address })))
+	const { instance, statuses } = startModule(
+		t,
+		withDevice(Connection.webSocket({ client: Device, connectTo: address })),
+	)
 	await instance.init({ port: 9, host: 'localhost' }, true)
 	await until(() => statuses.length >= 2)
 	assert.match(String(statuses[1][1]), /ECONNREFUSED/)
 })
 
 await test('a late reply is not mistaken for the next one', async (t) => {
-	const { port } = await serve(t, (socket) =>
+	const { port } = await webSocketServer(t, (socket) =>
 		socket.on('message', (data) => {
 			assert.ok(Buffer.isBuffer(data))
 			const text = JSON.stringify({ hello: 'to ' + data.toString().replaceAll('"', '') })
@@ -247,7 +193,7 @@ await test('a late reply is not mistaken for the next one', async (t) => {
 		}),
 	)
 	const results: string[] = []
-	const { instance } = start(
+	const { instance } = startModule(
 		t,
 		withDevice(
 			Effect.gen(function* () {
@@ -276,10 +222,10 @@ await test('a late reply is not mistaken for the next one', async (t) => {
 })
 
 await test('settings saved by the module itself also move the connection', async (t) => {
-	const first = await serve(t, () => {})
-	const second = await serve(t, () => {})
+	const first = await webSocketServer(t, () => {})
+	const second = await webSocketServer(t, () => {})
 	let move: Effect.Effect<void, Schema.SchemaError> = Effect.void
-	const { instance, statuses } = start(
+	const { instance, statuses } = startModule(
 		t,
 		withDevice(
 			Effect.gen(function* () {
@@ -314,26 +260,6 @@ class Speaker extends Rpc.Service<Speaker>()('test/Speaker', {
 	heartbeat: { every: Duration.millis(100), command: 'PING' },
 }) {}
 
-async function serveTcp(t: TestContext, onConnection: (socket: Socket) => void) {
-	const sockets: Socket[] = []
-	const server = createServer((socket) => {
-		sockets.push(socket)
-		socket.on('error', () => {})
-		onConnection(socket)
-	})
-	server.listen(0, '127.0.0.1')
-	await once(server, 'listening')
-	t.after(() => {
-		for (const socket of sockets) {
-			socket.destroy()
-		}
-		server.close()
-	})
-	const bound = server.address()
-	assert.ok(bound && typeof bound === 'object')
-	return { port: bound.port, sockets }
-}
-
 const speaker = (
 	use: (client: (typeof Speaker)['Service']) => Use,
 	whileConnected: Effect.Effect<void> = Effect.void,
@@ -352,12 +278,12 @@ const speaker = (
 	})
 
 await test('a decoder that throws skips its message and keeps the connection', async (t) => {
-	const { port, sockets } = await serveTcp(t, (socket) => {
+	const { port, sockets } = await tcpServer(t, (socket) => {
 		socket.write('BANNER\nWORD one\n')
 		socket.on('data', () => socket.write('WORD pong\n'))
 	})
 	const words: { word: string }[] = []
-	const { instance, logs } = start(
+	const { instance, logs } = startModule(
 		t,
 		speaker((client) => Effect.asVoid(collect(client.receive(Schema.toType(Word)), words))),
 	)
@@ -369,8 +295,8 @@ await test('a decoder that throws skips its message and keeps the connection', a
 })
 
 await test('a heartbeat notices a device that stopped reading while a large write is blocked', async (t) => {
-	const { port, sockets } = await serveTcp(t, (socket) => socket.pause())
-	const { instance, statuses } = start(
+	const { port, sockets } = await tcpServer(t, (socket) => socket.pause())
+	const { instance, statuses } = startModule(
 		t,
 		speaker((client) =>
 			client
@@ -384,7 +310,7 @@ await test('a heartbeat notices a device that stopped reading while a large writ
 })
 
 await test('an invalid TCP port waits for new settings', async (t) => {
-	const { instance, statuses } = start(
+	const { instance, statuses } = startModule(
 		t,
 		speaker(() => Effect.void),
 	)
@@ -397,7 +323,7 @@ await test('an invalid TCP port waits for new settings', async (t) => {
 await test('an action keeps running when its controls are rebuilt', async (t) => {
 	const names = await Effect.runPromise(SubscriptionRef.make('first'))
 	const finished: string[] = []
-	const { instance, logs, press } = start(
+	const { instance, logs, press } = startModule(
 		t,
 		toCompanion({
 			config: Port,
@@ -434,7 +360,7 @@ await test('an action keeps running when its controls are rebuilt', async (t) =>
 })
 
 await test('a login can wait for messages in any order, for longer than connecting may take', async (t) => {
-	const { port } = await serve(t, (socket) => {
+	const { port } = await webSocketServer(t, (socket) => {
 		socket.send('{"level":1}')
 		socket.send('{"hello":"greeting"}')
 		socket.on('message', () => {
@@ -443,7 +369,7 @@ await test('a login can wait for messages in any order, for longer than connecti
 		})
 	})
 	const seen: unknown[] = []
-	const { instance, statuses } = start(
+	const { instance, statuses } = startModule(
 		t,
 		withDevice(
 			Connection.webSocket({
@@ -466,8 +392,8 @@ await test('a login can wait for messages in any order, for longer than connecti
 })
 
 await test('a login that never finishes says so', async (t) => {
-	const { port } = await serve(t, () => {})
-	const { instance, statuses } = start(
+	const { port } = await webSocketServer(t, () => {})
+	const { instance, statuses } = startModule(
 		t,
 		withDevice(
 			Connection.webSocket({
@@ -484,14 +410,14 @@ await test('a login that never finishes says so', async (t) => {
 })
 
 await test('messages a module does not know are warned about once', async (t) => {
-	const { port } = await serve(t, (socket) => {
+	const { port } = await webSocketServer(t, (socket) => {
 		for (let meter = 0; meter < 200; meter++) {
 			socket.send(JSON.stringify({ meter }))
 		}
 		socket.send('{"level":1}')
 	})
 	const levels: { level: number }[] = []
-	const { instance, logs } = start(
+	const { instance, logs } = startModule(
 		t,
 		withDevice(
 			Effect.gen(function* () {
@@ -510,14 +436,14 @@ await test('when one of two connections closes, commands go to the other', async
 	const received: string[] = []
 	const peers: WebSocket[] = []
 	const serveNamed = (name: string) =>
-		serve(t, (socket) => {
+		webSocketServer(t, (socket) => {
 			peers.push(socket)
 			socket.on('message', () => received.push(name))
 		})
 	const main = await serveNamed('main')
 	const backup = await serveNamed('backup')
 	let send: Effect.Effect<void, ConnectionError | Schema.SchemaError> = Effect.void
-	const { instance } = start(
+	const { instance } = startModule(
 		t,
 		withDevice(
 			Effect.gen(function* () {
@@ -547,7 +473,7 @@ await test('when one of two connections closes, commands go to the other', async
 })
 
 await test('a crash in the recording hook is logged', async (t) => {
-	const { instance, logs } = start(
+	const { instance, logs } = startModule(
 		t,
 		toCompanion({
 			config: Port,
@@ -577,7 +503,7 @@ await test('discovery can drop the selected item, and settings that build on eac
 		}),
 	)
 	let discover: Effect.Effect<void, Schema.SchemaError> = Effect.void
-	const { instance, statuses, saved } = start(
+	const { instance, statuses, saved } = startModule(
 		t,
 		toCompanion({
 			config: Settings,
@@ -595,7 +521,7 @@ await test('discovery can drop the selected item, and settings that build on eac
 })
 
 await test('timed-out requests leave nothing behind, and pending ones end with their session', async (t) => {
-	const { port } = await serve(t, (socket) =>
+	const { port } = await webSocketServer(t, (socket) =>
 		socket.on('message', (data) => {
 			assert.ok(Buffer.isBuffer(data))
 			if (!data.toString().includes('silent')) {
@@ -605,7 +531,7 @@ await test('timed-out requests leave nothing behind, and pending ones end with t
 	)
 	const results: string[] = []
 	let ask: (command: string, timeout: Duration.Duration) => Effect.Effect<string> = () => Effect.succeed('')
-	const { instance, statuses, logs } = start(
+	const { instance, statuses, logs } = startModule(
 		t,
 		withDevice(
 			Effect.gen(function* () {
@@ -641,13 +567,13 @@ await test('timed-out requests leave nothing behind, and pending ones end with t
 
 await test('messages stay in order when they keep arriving while setup ends', async (t) => {
 	const total = 20_000
-	const { port } = await serve(t, (socket) => {
+	const { port } = await webSocketServer(t, (socket) => {
 		for (let level = 0; level < total; level++) {
 			socket.send(JSON.stringify({ level }))
 		}
 	})
 	const levels: { level: number }[] = []
-	const { instance } = start(
+	const { instance } = startModule(
 		t,
 		withDevice(
 			Effect.gen(function* () {
@@ -669,10 +595,10 @@ await test('messages stay in order when they keep arriving while setup ends', as
 
 await test('child fibers started in whileConnected live exactly as long as the connection', async (t) => {
 	const peers: WebSocket[] = []
-	const { port } = await serve(t, (socket) => peers.push(socket))
+	const { port } = await webSocketServer(t, (socket) => peers.push(socket))
 	let ticks = 0
 	let running = 0
-	const { instance } = start(
+	const { instance } = startModule(
 		t,
 		withDevice(
 			Connection.webSocket({
@@ -710,8 +636,7 @@ await test('child fibers started in whileConnected live exactly as long as the c
 
 await test('an action from rebuilt controls cannot publish over the new ones', async (t) => {
 	const names = await Effect.runPromise(SubscriptionRef.make('old'))
-	const values: Record<string, unknown> = {}
-	const { instance, press } = start(
+	const { instance, press, values } = startModule(
 		t,
 		toCompanion({
 			config: Port,
@@ -732,7 +657,6 @@ await test('an action from rebuilt controls cannot publish over the new ones', a
 				),
 			]),
 		}),
-		values,
 	)
 	await instance.init({}, true)
 	await wait(20)
@@ -743,11 +667,11 @@ await test('an action from rebuilt controls cannot publish over the new ones', a
 })
 
 await test('a form save that finishes late does not undo a newer save by the module', async (t) => {
-	const a = await serve(t, () => {})
-	const b = await serve(t, () => {})
-	const c = await serve(t, () => {})
+	const a = await webSocketServer(t, () => {})
+	const b = await webSocketServer(t, () => {})
+	const c = await webSocketServer(t, () => {})
 	let save: Effect.Effect<void, Schema.SchemaError> = Effect.void
-	const { instance, statuses } = start(
+	const { instance, statuses } = startModule(
 		t,
 		withDevice(
 			Effect.gen(function* () {
@@ -770,8 +694,8 @@ await test('a form save that finishes late does not undo a newer save by the mod
 })
 
 await test('a connection lost during a login is noticed while the login waits for something else', async (t) => {
-	const { port } = await serve(t, (socket) => socket.close(4401, 'No access'))
-	const { instance, statuses } = start(
+	const { port } = await webSocketServer(t, (socket) => socket.close(4401, 'No access'))
+	const { instance, statuses } = startModule(
 		t,
 		withDevice(
 			Connection.webSocket({
@@ -787,11 +711,11 @@ await test('a connection lost during a login is noticed while the login waits fo
 })
 
 await test('a refusal that arrives just before the connection closes still counts', async (t) => {
-	const { port } = await serve(t, (socket) => {
+	const { port } = await webSocketServer(t, (socket) => {
 		socket.send('{"hello":"denied"}')
 		socket.close(1000)
 	})
-	const { instance, statuses } = start(
+	const { instance, statuses } = startModule(
 		t,
 		withDevice(
 			Connection.webSocket({
@@ -811,12 +735,12 @@ await test('a refusal that arrives just before the connection closes still count
 })
 
 await test('a decoder that keeps throwing is reported once', async (t) => {
-	const { port } = await serveTcp(t, (socket) => {
+	const { port } = await tcpServer(t, (socket) => {
 		socket.write('BANNER\n'.repeat(50) + 'WORD one\n')
 		socket.on('data', () => socket.write('WORD pong\n'))
 	})
 	const words: { word: string }[] = []
-	const { instance, logs } = start(
+	const { instance, logs } = startModule(
 		t,
 		speaker((client) => Effect.asVoid(collect(client.receive(Schema.toType(Word)), words))),
 	)

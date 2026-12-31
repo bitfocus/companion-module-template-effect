@@ -18,39 +18,16 @@ import {
 } from '../src/module-api/index.ts'
 import { makeSupervisor } from '../src/module-api/connection.ts'
 import { toCompanion, type Runtime } from '../src/module-api/instance.ts'
+import { startModule } from './harness.ts'
 
 type Make = Effect.Effect<void, never, Runtime>
 
-// A module as its author sees it, with everything it tells the host.
-function start(
+const start = (
 	t: TestContext,
 	make: Make,
 	config: Parameters<typeof Module.configValues>[0] = BaseConfig,
 	send?: SendStrategy,
-) {
-	const { Instance } = toCompanion({ config: Module.configValues(config), make, send })
-	const statuses: unknown[][] = []
-	const logs: string[] = []
-	const actions: Record<string, { callback: (event: object, context: object) => Promise<unknown> }> = {}
-	const instance = new Instance({
-		_isInstanceContext: true,
-		id: 'one',
-		label: 'demo',
-		setActionDefinitions: (next: typeof actions) => Object.assign(actions, next),
-		setFeedbackDefinitions() {},
-		setVariableDefinitions() {},
-		setVariableValues() {},
-		setPresetDefinitions() {},
-		updateStatus: (...report: unknown[]) => statuses.push(report),
-	})
-	t.after(() => instance.destroy())
-	t.mock.method(instance, 'log', (level: string, message: string) => {
-		if (level !== 'debug') {
-			logs.push(level + ' ' + message)
-		}
-	})
-	return { instance, statuses, logs, actions }
-}
+) => startModule(t, toCompanion({ config: Module.configValues(config), make, send }))
 
 const settle = async () => {
 	for (let turn = 0; turn < 20; turn++) {
@@ -155,10 +132,10 @@ await test('an action interrupted by a disconnect ends with a clear warning', as
 			Option.some({ key: 'test', open: Effect.succeed({ listen: Deferred.await(dropped) }) }),
 		)
 	})
-	const { instance, logs, actions } = start(t, make)
+	const { instance, logs, press } = start(t, make)
 	await instance.init({}, true)
 	await settle()
-	const pending = actions.run.callback({ actionId: 'run', options: {}, id: 'a', controlId: 'b' }, {})
+	const pending = press('run')
 	await settle()
 	await Effect.runPromise(Deferred.fail(dropped, new ConnectionError({ kind: 'transient', message: 'Gone' })))
 	assert.equal(await pending, undefined)

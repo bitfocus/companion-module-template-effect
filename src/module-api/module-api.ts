@@ -11,8 +11,6 @@ import { Context, Duration, Effect, Layer, Option, Record, type Scope } from 'ef
 import { actionCallback, feedbackCallback, type ActionDefinition, type FeedbackDefinition } from './callbacks.ts'
 import { configFields, type Form } from './fields.ts'
 import { companionLogger } from './logger.ts'
-import { Network } from './network.ts'
-import { Color, Escape } from './utilities.ts'
 import { variableCommands } from './variables.ts'
 import { ModuleStatus } from './module-status.ts'
 import { Json } from './json.ts'
@@ -75,10 +73,6 @@ export interface ModuleCommands extends Record<Exclude<keyof Host, Reserved>, un
 	readonly label: Effect.Effect<string>
 	readonly instanceOptions: Effect.Effect<Readonly<Host['instanceOptions']>>
 	readonly setInstanceOptions: (options: Partial<Host['instanceOptions']>) => Effect.Effect<void>
-	readonly json: typeof Json
-	readonly network: typeof Network
-	readonly color: typeof Color
-	readonly escape: typeof Escape
 	readonly log: Command<'log'>
 	readonly saveConfig: ReturnType<typeof saveConfig>
 	readonly setVariableDefinitions: Command<'setVariableDefinitions'>
@@ -121,10 +115,6 @@ export class ModuleApi extends Context.Service<ModuleApi, ModuleCommands>()('com
 				Effect.sync(() => {
 					Object.assign(host.instanceOptions, options)
 				}),
-			json: Json,
-			network: Network,
-			color: Color,
-			escape: Escape,
 			log: (level, message) => log[level](message),
 			saveConfig: saveConfig(host),
 			...variableCommands(host),

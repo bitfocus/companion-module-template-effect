@@ -5,20 +5,20 @@ import type {
 	CompanionFeedbackButtonStyleResult,
 	JsonObject,
 } from '@companion-module/base'
-import { Cause, Effect, Exit, Fiber, Option, Predicate, Record, Schema, type Scope, type Stream } from 'effect'
+import { Cause, Effect, Exit, Fiber, Option, Predicate, Record, Schema, type Scope, Stream } from 'effect'
 import type { ModuleStatus } from './module-status.ts'
 import { type Form, actionFields, feedbackFields } from './fields.ts'
 import type { ActionContext, ActionDefinition, FeedbackDefinition } from './callbacks.ts'
 import {
 	CallbackScope,
 	DomainRegistry,
-	dynamic,
 	type Definitions,
 	type Dynamic,
 	type Installed,
 	type Reaction,
 } from './domain-registry.ts'
 import { isVariables, withLabel, type VariableSchema, type Variables } from './domain-variables.ts'
+import { Json } from './json.ts'
 import { ModuleApi } from './module-api.ts'
 
 type NoFields = Schema.Struct<{}>
@@ -35,14 +35,13 @@ type Run<Input, Output, Event, E, R> = (input: Input, event?: Omit<Event, 'optio
 interface Host {
 	// The next action of the same button can use the variables, so they must be up to date by then.
 	readonly sendChanges: Effect.Effect<void>
-	readonly api: ModuleApi['Service']
 	readonly lifetime: Scope.Scope
 	readonly callbacks: Scope.Scope
 }
 
 // Methods let a record hold controls with different inputs, while callers still see each one's own.
 interface Control<Input> {
-	encodeOptions(api: ModuleApi['Service'], input: Input): Effect.Effect<JsonObject, Schema.SchemaError>
+	encodeOptions(input: Input): Effect.Effect<JsonObject, Schema.SchemaError>
 }
 export interface Action<Input, E = Message, R = Services | ActionContext> extends Control<Input> {
 	run(input: Input, event?: Omit<CompanionActionEvent, 'options'>): Effect.Effect<void, E, R>
@@ -59,7 +58,7 @@ export interface Value<Input, Result = unknown, E = Message, R = Services> exten
 }
 
 function callback<Input, Result, Output, Event extends { options: unknown }, E extends Message, R>(
-	{ api, lifetime, callbacks }: Host,
+	{ lifetime, callbacks }: Host,
 	id: string,
 	control: {
 		readonly options: Schema.Decoder<Input>
@@ -68,7 +67,7 @@ function callback<Input, Result, Output, Event extends { options: unknown }, E e
 		readonly encode: (result: Result) => Effect.Effect<Output, Schema.SchemaError>
 	},
 ) {
-	const decode = api.json.decode(control.options)
+	const decode = Json.decode(control.options)
 	const stop = (message: string) =>
 		Effect.logWarning(message).pipe(Effect.annotateLogs({ endpoint: id }), Effect.as(control.fallback))
 	return (event: Event) =>
@@ -116,7 +115,7 @@ export function action<
 	const { name, run, options = noFields } = control
 	return {
 		run,
-		encodeOptions: (api, input) => api.json.object(options)(input),
+		encodeOptions: Json.object(options),
 		install: (host, id) => ({
 			name,
 			options: actionFields(options),
@@ -141,7 +140,7 @@ export function feedback<S extends Form = NoFields, E extends Message = never, R
 	return {
 		style,
 		when,
-		encodeOptions: (api, input) => api.json.object(options)(input),
+		encodeOptions: Json.object(options),
 		install: (host, id) => ({
 			type: 'boolean',
 			name,
@@ -167,12 +166,12 @@ export function value<
 	const { name, result, read, options = noFields } = control
 	return {
 		read,
-		encodeOptions: (api, input) => api.json.object(options)(input),
+		encodeOptions: Json.object(options),
 		install: (host, id) => ({
 			type: 'value',
 			name,
 			options: feedbackFields(options),
-			callback: callback(host, id, { options, run: read, fallback: null, encode: host.api.json.encode(result) }),
+			callback: callback(host, id, { options, run: read, fallback: null, encode: Json.encode(result) }),
 		}),
 	}
 }
@@ -211,8 +210,6 @@ export interface DomainValue<A, F, V, X = Reaction> extends Mountable {
 	readonly reactions: readonly X[]
 }
 type Mounted<R> = Effect.Effect<Mountable | Dynamic<R>, never, Services | R>
-
-const prepare = <R>(domain: Effect.Effect<Mountable, never, R>) => Effect.flatMap(domain, ({ install }) => install)
 
 type Uses = Record<string, Effect.Effect<unknown, never, unknown>>
 type Used<U extends Uses> = { readonly [K in keyof U]: Effect.Success<U[K]> }
@@ -280,7 +277,6 @@ function define(
 			const lifetime = yield* Effect.scope
 			const api = yield* ModuleApi
 			const host: Host = {
-				api,
 				sendChanges: live?.flush ?? Effect.void,
 				lifetime,
 				callbacks: Option.getOrElse(yield* CallbackScope, () => lifetime),
@@ -304,12 +300,12 @@ function define(
 				presets: Effect.fn('Domain.presets')(function* (label: string) {
 					const result: CompanionPresetDefinitions = {}
 					for (const [id, { name, text, press, when }] of Object.entries(presets)) {
-						const options = yield* actions[press.id].encodeOptions(api, press.options ?? {})
+						const options = yield* actions[press.id].encodeOptions(press.options ?? {})
 						const lit = when && feedbacks[when.id]
 						const active = lit &&
 							'style' in lit && {
 								feedbackId: when.id,
-								options: yield* lit.encodeOptions(api, when.options ?? {}),
+								options: yield* lit.encodeOptions(when.options ?? {}),
 								style: lit.style,
 							}
 						result[id] = {
@@ -354,9 +350,19 @@ export const Domain = {
 			| readonly Effect.Effect<Mountable, never, Services | R>[]
 			| undefined,
 	) =>
-		dynamic(changes, (snapshot) => {
-			const next = build(snapshot)
-			return Effect.isEffect(next) ? prepare(next) : next?.map(prepare)
+		Effect.succeed({
+			changes: changes.pipe(
+				Stream.changes,
+				Stream.map((snapshot) =>
+					Effect.suspend(() => {
+						const next = build(snapshot) ?? []
+						return Effect.forEach(
+							Effect.isEffect(next) ? [next] : next,
+							Effect.flatMap(({ install }) => install),
+						)
+					}),
+				),
+			),
 		}),
 	define,
 }

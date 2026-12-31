@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { createServer, type Socket } from 'node:net'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
 import { Deferred, Duration, Effect, Option, Redacted, Schema, SchemaTransformation, Stream } from 'effect'
 import { WebSocketServer, type WebSocket } from 'ws'
-import { Connection, ConnectionError, Field, Module, Rpc, Status, webSocketTransport } from '../src/module-api/index.ts'
+import { Connection, ConnectionError, Field, Module, Rpc, Status } from '../src/module-api/index.ts'
+import { webSocketTransport } from '../src/module-api/connection.ts'
 import { messageSplitter } from '../src/module-api/tcp.ts'
 import { toCompanion, type Runtime } from '../src/module-api/instance.ts'
+import { startModule, tcpServer, until, webSocketServer } from './harness.ts'
 
 const LoginResult = Schema.Struct({ login: Schema.Boolean })
 const Reply = Schema.Struct({ seq: Schema.Int, value: Schema.String })
@@ -31,68 +32,8 @@ const ConfigValues = Module.configValues(
 	),
 )
 
-async function until(check: () => boolean) {
-	for (let attempt = 0; attempt < 300 && !check(); attempt++) {
-		await wait(10)
-	}
-	assert.ok(check(), 'Timed out')
-}
-
 type Make = Effect.Effect<void, never, Runtime | (typeof ConfigValues)['Identifier']>
-function start(t: TestContext, make: Make) {
-	const { Instance } = toCompanion({ config: ConfigValues, make })
-	const statuses: unknown[][] = []
-	const logs: string[] = []
-	const instance = new Instance({
-		_isInstanceContext: true,
-		id: 'one',
-		label: 'demo',
-		setActionDefinitions() {},
-		setFeedbackDefinitions() {},
-		setVariableDefinitions() {},
-		setVariableValues() {},
-		setPresetDefinitions() {},
-		updateStatus: (...report: unknown[]) => statuses.push(report),
-	})
-	t.after(() => instance.destroy())
-	t.mock.method(instance, 'log', (level: string, message: string) => logs.push(level + ' ' + message))
-	return { instance, statuses, logs }
-}
-
-async function webSocketServer(t: TestContext, onConnection: (socket: WebSocket, headers: object) => void) {
-	const server = new WebSocketServer({ port: 0, host: '127.0.0.1' })
-	server.on('connection', (socket, request) => onConnection(socket, request.headers))
-	await once(server, 'listening')
-	t.after(() => {
-		for (const client of server.clients) {
-			client.terminate()
-		}
-		server.close()
-	})
-	const address = server.address()
-	assert.ok(address && typeof address === 'object')
-	return address.port
-}
-
-async function tcpServer(t: TestContext, onConnection: (socket: Socket) => void) {
-	const sockets = new Set<Socket>()
-	const server = createServer((socket) => {
-		sockets.add(socket)
-		socket.on('error', () => {})
-		onConnection(socket)
-	})
-	server.listen(0, '127.0.0.1')
-	await once(server, 'listening')
-	t.after(() => {
-		for (const socket of sockets) {
-			socket.destroy()
-		}
-		server.close()
-	})
-	const address = server.address()
-	assert.ok(address && typeof address === 'object')
-	return { port: address.port, sockets }
-}
+const start = (t: TestContext, make: Make) => startModule(t, toCompanion({ config: ConfigValues, make }))
 
 const listenTo = (socket: WebSocket, handle: (command: typeof Command.Type) => void) =>
 	socket.on('message', (data) =>
@@ -102,7 +43,7 @@ const listenTo = (socket: WebSocket, handle: (command: typeof Command.Type) => v
 await test('a login runs before the session, and messages that arrive with the reply are not lost', async (t) => {
 	const levels: string[] = []
 	const passwords: unknown[] = []
-	const port = await webSocketServer(t, (socket) =>
+	const { port } = await webSocketServer(t, (socket) =>
 		listenTo(socket, ({ op, password }) => {
 			passwords.push([op, password])
 			socket.send('{"level":1}')
@@ -154,7 +95,7 @@ await test('a login runs before the session, and messages that arrive with the r
 
 await test('a rejected login stops retrying and reports an authentication failure', async (t) => {
 	let connections = 0
-	const port = await webSocketServer(t, (socket) => {
+	const { port } = await webSocketServer(t, (socket) => {
 		connections++
 		listenTo(socket, () => socket.send('{"login":false}'))
 	})
@@ -179,7 +120,7 @@ await test('a rejected login stops retrying and reports an authentication failur
 
 await test('requests match replies by ID, keep their order without one, and fail when the connection drops', async (t) => {
 	const waiting: number[] = []
-	const port = await webSocketServer(t, (socket) =>
+	const { port } = await webSocketServer(t, (socket) =>
 		listenTo(socket, ({ op, seq }) => {
 			if (op === 'drop') {
 				socket.terminate()
@@ -239,7 +180,7 @@ await test('requests match replies by ID, keep their order without one, and fail
 })
 
 await test('a session can ask for its state while it is being mounted', async (t) => {
-	const port = await webSocketServer(t, (socket) =>
+	const { port } = await webSocketServer(t, (socket) =>
 		listenTo(socket, () => {
 			socket.send('{"level":5}')
 			socket.send('{"seq":1,"value":"ready"}')
@@ -271,7 +212,7 @@ await test('a session can ask for its state while it is being mounted', async (t
 
 await test('a stuck subscriber loses its oldest messages without stopping the others', async (t) => {
 	const total = 2000
-	const port = await webSocketServer(t, (socket) => {
+	const { port } = await webSocketServer(t, (socket) => {
 		for (let level = 1; level <= total; level++) {
 			socket.send(JSON.stringify({ level }))
 		}
@@ -343,7 +284,7 @@ await test('a refused WebSocket login is an authentication failure, and headers 
 
 await test('a WebSocket that stops answering pings is reported as lost', async (t) => {
 	const peers: WebSocket[] = []
-	const port = await webSocketServer(t, (socket) => peers.push(socket))
+	const { port } = await webSocketServer(t, (socket) => peers.push(socket))
 	const make = Effect.gen(function* () {
 		const settings = yield* ConfigValues
 		const mixer = yield* Mixer
@@ -424,9 +365,9 @@ await test('a line-based TCP device works, and a missing heartbeat reconnects', 
 	assert.deepEqual(commands, ['SET 7'])
 	assert.equal(logs.filter((line) => line.includes('invalid device message')).length, 1)
 	await wait(1000)
-	assert.equal(sockets.size, 1)
+	assert.equal(sockets.length, 1)
 	answering = false
-	await until(() => sockets.size === 2)
+	await until(() => sockets.length === 2)
 	assert.ok(statuses.some(([, message]) => message === 'The device stopped responding.'))
 })
 

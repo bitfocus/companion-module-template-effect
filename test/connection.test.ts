@@ -17,12 +17,11 @@ import {
 	ModuleStatus,
 	Status,
 	CurrentConnection,
-	Rpc,
-	webSocketTransport,
 	type Session,
 	action,
 } from '../src/module-api/index.ts'
-import { makeSupervisor, supervise } from '../src/module-api/connection.ts'
+import { makeSupervisor, supervise, webSocketTransport } from '../src/module-api/connection.ts'
+import { makeClient } from '../src/module-api/rpc.ts'
 import { testApi, withDomains } from './api.ts'
 
 // Messages cross a few fibers on their way to a domain.
@@ -144,13 +143,13 @@ await test('commands use the current session of their own client and are never r
 		return client
 	})
 	const tick = TestClock.adjust(Duration.millis(1))
-	const makeClient = Rpc.make({
+	const client = makeClient({
 		incoming: Schema.String,
 		outgoing: Schema.Struct({ value: Schema.Int }),
 	})
 	const program = Effect.gen(function* () {
-		const one = yield* makeClient
-		const two = yield* makeClient
+		const one = yield* client
+		const two = yield* client
 		const first = yield* makeSupervisor()
 		const second = yield* makeSupervisor()
 		const send = one.send({ value: 1 })
@@ -193,7 +192,7 @@ await test('closing a session fails blocked and queued writes without sending th
 	const transport = Layer.succeed(Socket.WebSocketConstructor, () => socket)
 	const tick = TestClock.adjust(Duration.millis(1))
 	const program = Effect.gen(function* () {
-		const client = yield* Rpc.make({
+		const client = yield* makeClient({
 			incoming: Schema.String,
 			outgoing: Schema.String,
 		})

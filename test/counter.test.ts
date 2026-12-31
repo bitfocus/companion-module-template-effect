@@ -6,8 +6,9 @@ import { Device } from '../src/device.ts'
 import { companionLogger } from '../src/module-api/logger.ts'
 import { BaseConfig, ConfigValues } from '../src/config.ts'
 import { counter } from '../src/domains/counter.ts'
+import { Json } from '../src/module-api/json.ts'
 import { makeSettings, makeSettingsState } from '../src/module-api/settings.ts'
-import { ModuleApi, Domain, Send, type ActionDefinitions } from '../src/module-api/index.ts'
+import { Domain, Send, type ActionDefinitions } from '../src/module-api/index.ts'
 import { DefaultSend } from '../src/module-api/send.ts'
 import { testApi, testDevice, testSettings, withDomains } from './api.ts'
 
@@ -129,18 +130,17 @@ await test('a slow publication cannot be overtaken by a later button press', asy
 	assert.deepEqual(published, [0, 1, 3])
 })
 
-await test('ModuleApi handles JSON transformations and malformed input', async () => {
+await test('JSON messages handle transformations and malformed input', async () => {
 	const program = Effect.gen(function* () {
-		const { json } = yield* ModuleApi
 		const Packet = Schema.Struct({ seq: Schema.BigInt })
-		const parse = json.parse(Packet)
-		const data = yield* json.stringify(Packet)({ seq: 123n })
+		const parse = Json.parse(Packet)
+		const data = yield* Json.stringify(Packet)({ seq: 123n })
 		assert.equal(data, '{"seq":"123"}')
 		assert.deepEqual(yield* parse(data), { seq: 123n })
 		assert.ok(yield* Effect.isFailure(parse('{')))
 		assert.ok(yield* Effect.isFailure(parse('{"seq":"oops"}')))
 	})
-	await Effect.runPromise(program.pipe(Effect.provide(testApi())))
+	await Effect.runPromise(program)
 })
 
 await test('unchanged settings stay silent while invalidation and recovery reach subscribers', async () => {

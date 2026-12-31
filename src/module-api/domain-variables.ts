@@ -1,5 +1,6 @@
 import type { CompanionVariableValues } from '@companion-module/base'
 import { Effect, Equal, Option, PubSub, type Schema, Semaphore, Stream } from 'effect'
+import { Json } from './json.ts'
 import type { ModuleApi } from './module-api.ts'
 import { DefaultSend, Send, type SendStrategy } from './send.ts'
 
@@ -63,9 +64,9 @@ export const variables = Effect.fn('Domain.variables')(function* <S extends Vari
 	// A subscriber that starts late still hears about the last change. Values are never taken from here.
 	const changes = yield* PubSub.sliding<Partial<Values>>({ capacity: 64, replay: 1 })
 	const sending = yield* Semaphore.make(1)
+	const encode = makeEncoder(schema)
 	let direct = strategy === Send.immediately
 	let connection: Connection | undefined
-	let encode: ReturnType<typeof makeEncoder> | undefined
 	let snapshot: Option.Option<Values> | undefined
 
 	const isComplete = (copy: Partial<Values>): copy is Values => Object.keys(Object(copy)).length === total
@@ -78,7 +79,7 @@ export const variables = Effect.fn('Domain.variables')(function* <S extends Vari
 	}
 
 	const flush = Effect.gen(function* () {
-		if (!connection?.isOpen() || !encode) {
+		if (!connection?.isOpen()) {
 			return
 		}
 		const changed = [...unsent]
@@ -135,7 +136,6 @@ export const variables = Effect.fn('Domain.variables')(function* <S extends Vari
 			}),
 		connect: Effect.fn('Variables.connect')(function* (next: Connection) {
 			connection = next
-			encode = makeEncoder(next.api, schema)
 			if (direct) {
 				return
 			}
@@ -152,10 +152,10 @@ export const variables = Effect.fn('Domain.variables')(function* <S extends Vari
 	return result
 })
 
-function makeEncoder(api: ModuleApi['Service'], schema: VariableSchema) {
-	const encoders = new Map<string, ReturnType<typeof api.json.encode>>()
+function makeEncoder(schema: VariableSchema) {
+	const encoders = new Map<string, ReturnType<typeof Json.encode>>()
 	const encoderFor = (key: string) => {
-		const encode = encoders.get(key) ?? api.json.encode(schema.fields[key])
+		const encode = encoders.get(key) ?? Json.encode(schema.fields[key])
 		encoders.set(key, encode)
 		return encode
 	}

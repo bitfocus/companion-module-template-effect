@@ -12,7 +12,7 @@ import {
 	Semaphore,
 	Stream,
 } from 'effect'
-import { ModuleApi } from './module-api.ts'
+import { Json } from './json.ts'
 import type { Session, Transport } from './connection.ts'
 import { ConnectionError } from './connection-error.ts'
 import { makeSubscribers } from './subscribers.ts'
@@ -41,7 +41,7 @@ type Protocol<Input, Output> = {
 
 type SendError = ConnectionError | Schema.SchemaError
 
-export interface ReplyOptions<A> {
+interface ReplyOptions<A> {
 	readonly reply: Schema.Codec<A, unknown>
 	// Pick the reply by its request ID. Requests without this run one at a time.
 	readonly matching?: (reply: A) => boolean
@@ -95,17 +95,17 @@ interface Arrival<Input> {
 	used: boolean
 }
 
-function codec<Input, Output>(api: ModuleApi['Service'], protocol: Protocol<Input, Output>) {
+function codec<Input, Output>(protocol: Protocol<Input, Output>) {
 	return protocol.format === 'text'
 		? {
 				parse: Schema.decodeUnknownEffect(protocol.incoming),
 				encode: Schema.encodeEffect(protocol.outgoing),
 			}
-		: { parse: api.json.parse(protocol.incoming), encode: api.json.stringify(protocol.outgoing) }
+		: { parse: Json.parse(protocol.incoming), encode: Json.stringify(protocol.outgoing) }
 }
 
-const make = Effect.fn('Rpc.make')(function* <Input, Output>(protocol: Protocol<Input, Output>) {
-	const { parse, encode } = codec(yield* ModuleApi, protocol)
+export const makeClient = Effect.fn('Rpc.makeClient')(function* <Input, Output>(protocol: Protocol<Input, Output>) {
+	const { parse, encode } = codec(protocol)
 	const subscribers = makeSubscribers<Input>()
 	// The newest open session sends. When it closes, an older one that is still open takes over.
 	const sessions: Commands<Input, Output>[] = []
@@ -380,10 +380,10 @@ const Service =
 	<Self>() =>
 	<const Id extends string, Input, Output>(id: Id, protocol: Protocol<Input, Output>) =>
 		class extends Context.Service<Self, RpcClient<Input, Output>>()(id) {
-			static readonly make = make(protocol)
+			static readonly make = makeClient(protocol)
 			// Keeps the client open for as long as the module instance.
 			static readonly provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
 				Effect.provideServiceEffect(effect, this, this.make)
 		}
 
-export const Rpc = { make, Service }
+export const Rpc = { Service }

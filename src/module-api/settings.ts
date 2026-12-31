@@ -12,9 +12,10 @@ import {
 	SubscriptionRef,
 } from 'effect'
 import { configFields, describeIssues, type Form } from './fields.ts'
+import { Json } from './json.ts'
 import { ModuleApi } from './module-api.ts'
 
-export type ConfigEffect<S extends Form> = Effect.Effect<S, never, ModuleApi>
+type ConfigEffect<S extends Form> = Effect.Effect<S, never, ModuleApi>
 
 const CurrentConfig = Context.Reference<Option.Option<unknown>>('companion/CurrentConfig', {
 	defaultValue: () => Option.none(),
@@ -28,7 +29,7 @@ export const generateConfig = <S extends Form>(config: ConfigEffect<S>, current:
 	Effect.provideService(config, CurrentConfig, current)
 
 // The message is for the person at the settings form. The details are for the log.
-export class InvalidSettings extends Schema.TaggedError<InvalidSettings, { readonly brand: unique symbol }>()(
+class InvalidSettings extends Schema.TaggedError<InvalidSettings, { readonly brand: unique symbol }>()(
 	'InvalidSettings',
 	{ message: Schema.String, details: Schema.String },
 ) {}
@@ -112,7 +113,7 @@ export const makeSettings = Effect.fn('Module.settings')(function* <S extends Fo
 		generateConfig(config, current).pipe(Effect.provideService(ModuleApi, api))
 	// Decode what is usable on its own. Fields that depend on the rest fall back to their defaults.
 	const readUsable = Effect.fn('Settings.readUsable')(function* (schema: S, input: unknown) {
-		const decode = api.json.decode<C>(schema)
+		const decode = Json.decode<C>(schema)
 		return yield* decode(input, { errors: 'all' }).pipe(
 			Effect.catch((error) => {
 				const rejected = new Set(describeIssues(schema, error).map(({ id }) => id))
@@ -141,13 +142,11 @@ export const makeSettings = Effect.fn('Module.settings')(function* <S extends Fo
 				const previous = current.lastValid
 				// After a restart, the form depends on what was saved. Read that before building it.
 				const schema = yield* schemaFor(Option.isSome(previous) ? previous : yield* readSaved(input))
-				const result = yield* api.json
-					.decode<C>(schema)(input, { errors: 'all' })
-					.pipe(
-						Effect.map((decoded) => keepStored(schema, previous, decoded)),
-						Effect.mapError(invalidSettings(schema)),
-						Effect.result,
-					)
+				const result = yield* Json.decode<C>(schema)(input, { errors: 'all' }).pipe(
+					Effect.map((decoded) => keepStored(schema, previous, decoded)),
+					Effect.mapError(invalidSettings(schema)),
+					Effect.result,
+				)
 				const state = Result.isSuccess(result)
 					? { lastValid: Option.some(result.success), active: true }
 					: { lastValid: previous, active: false }

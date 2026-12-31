@@ -6,15 +6,20 @@ import {
 	ActionContext,
 	ButtonGraphicsDecorationType,
 	ButtonGraphicsShowStatusIcons,
-	Color,
 	Domain,
-	Escape,
 	Field,
 	INTERNAL_PRESET_MIN_API_VERSION,
 	Module,
 	ModuleApi,
 	Network,
 	Regex,
+	combineRgb,
+	splitRgb,
+	splitHsl,
+	splitHsv,
+	splitHex,
+	parseEscapeCharacters,
+	substituteEscapeCharacters,
 	Status,
 	Upgrade,
 	actionFields,
@@ -38,13 +43,13 @@ const equivalents = {
 	createModuleLogger: Effect.annotateLogs,
 	literal: Function.identity,
 	assertNever: Match.exhaustive,
-	combineRgb: Color.combineRgb,
-	splitRgb: Color.splitRgb,
-	splitHsl: Color.splitHsl,
-	splitHsv: Color.splitHsv,
-	splitHex: Color.splitHex,
-	parseEscapeCharacters: Escape.parse,
-	substituteEscapeCharacters: Escape.substitute,
+	combineRgb,
+	splitRgb,
+	splitHsl,
+	splitHsv,
+	splitHex,
+	parseEscapeCharacters,
+	substituteEscapeCharacters,
 	EmptyUpgradeScript: Upgrade.empty,
 	CreateConvertToBooleanFeedbackUpgradeScript: Upgrade.booleanFeedback,
 	CreateUseActionResultStoreUpgradeScript: Upgrade.actionResultStore,
@@ -58,19 +63,6 @@ await test('the entire SDK value surface has an equivalent', () => {
 	for (const value of Object.values(equivalents)) {
 		assert.notEqual(value, undefined)
 	}
-})
-
-await test('color and escape effects preserve SDK behavior', async () => {
-	const program = Effect.gen(function* () {
-		const rgb = yield* Color.combineRgb(10, 20, 30)
-		assert.deepEqual(yield* Color.splitRgb(rgb), { r: 10, g: 20, b: 30, a: 1 })
-		assert.equal(yield* Color.splitHex(rgb), Sdk.splitHex(rgb))
-		assert.deepEqual(yield* Color.splitHsv(rgb), Sdk.splitHsv(rgb))
-		assert.deepEqual(yield* Color.splitHsl(rgb), Sdk.splitHsl(rgb))
-		assert.equal(yield* Escape.parse('a\\nb'), Sdk.parseEscapeCharacters('a\\nb'))
-		assert.equal(yield* Escape.substitute('a\nb'), Sdk.substituteEscapeCharacters('a\nb'))
-	})
-	await Effect.runPromise(program)
 })
 
 class Device extends Context.Service<Device, { readonly record: (entry: string) => Effect.Effect<void> }>()(

@@ -7,7 +7,8 @@ import { companionLogger } from '../src/module-api/logger.ts'
 import { BaseConfig, ConfigValues } from '../src/config.ts'
 import { counter } from '../src/domains/counter.ts'
 import { makeSettings, makeSettingsState } from '../src/module-api/settings.ts'
-import { ModuleApi, Domain, type ActionDefinitions } from '../src/module-api/index.ts'
+import { ModuleApi, Domain, Send, type ActionDefinitions } from '../src/module-api/index.ts'
+import { DefaultSend } from '../src/module-api/send.ts'
 import { testApi, testDevice, testSettings, withDomains } from './api.ts'
 
 const press = (amount: number) => ({
@@ -90,16 +91,13 @@ await test('a mounted domain validates its input and publishes only what changed
 		yield* add.callback(press(2))
 		yield* add.callback(press(1.5))
 		yield* domain.settings.update((current) => ({ ...current, target: 2 }))
-		yield* Effect.yieldNow
+		// Short steps let the module keep up when the machine is busy.
+		yield* Effect.sleep(Duration.millis(10)).pipe(Effect.repeat({ times: 12 }))
 	})
 	await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(Layer.merge(api, logger))))
 	assert.equal(warnings.length, 1)
 	assert.match(warnings[0], /amount/)
-	assert.deepEqual(published, [
-		{ count: 0, target: 10 },
-		{ count: 2, target: 10 },
-		{ count: 2, target: 2 },
-	])
+	assert.deepEqual(published, [{ count: 0, target: 10 }, { count: 2 }, { target: 2 }])
 })
 
 await test('a slow publication cannot be overtaken by a later button press', async () => {
@@ -125,7 +123,9 @@ await test('a slow publication cannot be overtaken by a later button press', asy
 		yield* Fiber.joinAll([first, second])
 	})
 
-	await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(api)))
+	await Effect.runPromise(
+		program.pipe(Effect.scoped, Effect.provideService(DefaultSend, Send.immediately), Effect.provide(api)),
+	)
 	assert.deepEqual(published, [0, 1, 3])
 })
 

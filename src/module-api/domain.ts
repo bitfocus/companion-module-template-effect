@@ -18,6 +18,7 @@ import {
 	type Installed,
 	type Reaction,
 } from './domain-registry.ts'
+import { isVariables, withLabel, type VariableSchema, type Variables } from './domain-variables.ts'
 import { ModuleApi } from './module-api.ts'
 
 type NoFields = Schema.Struct<{}>
@@ -32,6 +33,8 @@ type Run<Input, Output, Event, E, R> = (input: Input, event?: Omit<Event, 'optio
 
 // What a control needs from the domain it is mounted in.
 interface Host {
+	// The next action of the same button can use the variables, so they must be up to date by then.
+	readonly sendChanges: Effect.Effect<void>
 	readonly api: ModuleApi['Service']
 	readonly lifetime: Scope.Scope
 	readonly callbacks: Scope.Scope
@@ -117,7 +120,12 @@ export function action<
 		install: (host, id) => ({
 			name,
 			options: actionFields(options),
-			callback: callback(host, id, { options, run, fallback: undefined, encode: Effect.succeed }),
+			callback: callback(host, id, {
+				options,
+				run: (input, event) => run(input, event).pipe(Effect.ensuring(host.sendChanges)),
+				fallback: undefined,
+				encode: Effect.succeed,
+			}),
 		}),
 	}
 }
@@ -168,56 +176,6 @@ export function value<
 		}),
 	}
 }
-
-type Send = (values: unknown) => Effect.Effect<void>
-export interface Variables<S extends Form> {
-	readonly schema: S
-	/** The values that were published last. */
-	readonly get: Effect.Effect<Option.Option<S['Type']>>
-	/** Only the values that changed reach Companion. */
-	publish(values: S['Type']): Effect.Effect<void>
-	/** Shows the live value in a button text. */
-	text(key: keyof S['fields'] & string): string
-	connect(api: ModuleApi['Service'], isOpen: () => boolean): Effect.Effect<void>
-}
-
-// Finds variables that a domain created but did not return.
-const created = new WeakSet<object>()
-
-// Presets are written before the label is known, and it can change later.
-const ownLabel = '$(this-connection:'
-
-/** Creates the variables of a domain. They keep their latest values, so they can also hold its state. */
-export const variables = <S extends Form>(schema: S): Effect.Effect<Variables<S>> =>
-	Effect.sync(() => {
-		let latest = Option.none<S['Type']>()
-		let send: Send = () => Effect.void
-		const result: Variables<S> = {
-			schema,
-			get: Effect.sync(() => latest),
-			publish: (values) =>
-				Effect.suspend(() => {
-					latest = Option.some(values)
-					return send(values)
-				}),
-			text: (key) => `${ownLabel}${key})`,
-			connect: (api, isOpen) => {
-				const encode = api.json.object(schema)
-				send = (values: S['Type']) =>
-					encode(values).pipe(
-						Effect.matchEffect({
-							onFailure: (error) => Effect.logError(error.message),
-							// An action can outlive its controls. The rebuilt ones own these variables now.
-							onSuccess: (encoded) => (isOpen() ? api.setVariableValues(encoded) : Effect.void),
-						}),
-					)
-				// Registration comes first, so send what was published before it now.
-				return Effect.suspend(() => Option.match(latest, { onNone: () => Effect.void, onSome: send }))
-			},
-		}
-		created.add(result)
-		return result
-	})
 
 type Actions = Record<string, Action<unknown>>
 type Feedbacks = Record<string, Feedback<unknown> | Value<unknown>>
@@ -287,7 +245,7 @@ function define<
 	const U extends Uses,
 	A extends Actions = {},
 	F extends Feedbacks = {},
-	V extends Variables<Form> | undefined = undefined,
+	V extends Variables<VariableSchema> | undefined = undefined,
 	X extends Reaction = never,
 >(
 	uses: U,
@@ -297,20 +255,21 @@ function define(
 	uses: Uses,
 	build: (
 		used: Record<string, unknown> & Tools,
-	) => Built<Actions, Feedbacks, Variables<Form> | undefined, Reaction, AnyPreset>,
+	) => Built<Actions, Feedbacks, Variables<VariableSchema> | undefined, Reaction, AnyPreset>,
 ) {
 	const assemble = (used: Record<string, unknown>) => {
 		let connected: ModuleApi['Service'] | undefined
+		let published: Variables<VariableSchema> | undefined
 		const domain = build({
 			...used,
-			refresh: (...ids) => Effect.suspend(() => connected?.checkFeedbacks(...ids) ?? Effect.void),
+			refresh: (...ids) =>
+				Effect.suspend(() => published?.refresh(ids) ?? connected?.checkFeedbacks(...ids) ?? Effect.void),
 		})
 		const { name, reactions = [], definitions, presets = {}, actions = {}, feedbacks = {} } = domain
-		const published = domain.variables
+		published = domain.variables
+		const live = domain.variables
 
-		const forgotten = Object.values(used).some(
-			(item) => item !== published && Predicate.isObject(item) && created.has(item),
-		)
+		const forgotten = Object.values(used).some((item) => item !== live && isVariables(item))
 
 		const install = Effect.gen(function* () {
 			if (forgotten) {
@@ -322,18 +281,24 @@ function define(
 			const api = yield* ModuleApi
 			const host: Host = {
 				api,
+				sendChanges: live?.flush ?? Effect.void,
 				lifetime,
 				callbacks: Option.getOrElse(yield* CallbackScope, () => lifetime),
 			}
 			connected = api
-			const connect = published?.connect(api, () => !Predicate.isTagged(lifetime.state, 'Closed'))
+			const connect = live?.connect({
+				api,
+				// An action can outlive its controls. The rebuilt ones own these variables now.
+				isOpen: () => !Predicate.isTagged(lifetime.state, 'Closed'),
+			})
 			return {
 				name,
 				definitions,
-				reactions: connect ? [connect, ...reactions] : reactions,
+				// Reactions start in order, so the last one sends all initial values together.
+				reactions: live && connect ? [connect, ...reactions, live.flush] : reactions,
 				actions: Record.map(actions, (control, id) => control.install(host, id)),
 				feedbacks: Record.map(feedbacks, (control, id) => control.install(host, id)),
-				variables: Record.map(published?.schema.fields ?? {}, (field, id) => ({
+				variables: Record.map(live?.schema.fields ?? {}, (field, id) => ({
 					name: Schema.resolveAnnotations(field)?.title ?? id,
 				})),
 				presets: Effect.fn('Domain.presets')(function* (label: string) {
@@ -351,7 +316,7 @@ function define(
 							type: 'simple',
 							name,
 							style: {
-								text: text.replaceAll(ownLabel, `$(${label}:`),
+								text: withLabel(text, label),
 								size: 'auto',
 								color: 0xffffff,
 								bgcolor: 0x142338,
@@ -365,7 +330,7 @@ function define(
 				}, Effect.orDie),
 			}
 		})
-		return { name, reactions, install, actions, feedbacks, variables: published }
+		return { name, reactions, install, actions, feedbacks, variables: live }
 	}
 	// oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- The signature above names the services.
 	return resolve(uses).pipe(Effect.map(assemble), Effect.withSpan('Domain.define'))

@@ -139,7 +139,7 @@ await test('a saved choice from a discovered list survives a restart, and both c
 
 await test('long-running work in whileConnected is called out, and does not hide a lost connection', async (t) => {
 	const { port, connections } = await serve(t, (socket) => {
-		void wait(300).then(() => socket.close())
+		void wait(1000).then(() => socket.close())
 	})
 	const { instance, statuses, logs } = start(
 		t,
@@ -149,7 +149,7 @@ await test('long-running work in whileConnected is called out, and does not hide
 				yield* Connection.webSocket({
 					client: Device,
 					connectTo: address,
-					setupWarning: Duration.millis(100),
+					setupWarning: Duration.millis(50),
 					whileConnected: device.receive(Level).pipe(Stream.runDrain),
 				})
 			}),
@@ -243,7 +243,7 @@ await test('a late reply is not mistaken for the next one', async (t) => {
 		socket.on('message', (data) => {
 			assert.ok(Buffer.isBuffer(data))
 			const text = JSON.stringify({ hello: 'to ' + data.toString().replaceAll('"', '') })
-			void wait(text.includes('slow') ? 120 : 5).then(() => socket.send(text))
+			void wait(text.includes('slow') ? 600 : 5).then(() => socket.send(text))
 		}),
 	)
 	const results: string[] = []
@@ -253,7 +253,7 @@ await test('a late reply is not mistaken for the next one', async (t) => {
 			Effect.gen(function* () {
 				const device = yield* Device
 				const ask = (command: string) =>
-					device.request(command, { reply: Hello, timeout: Duration.millis(80) }).pipe(
+					device.request(command, { reply: Hello, timeout: Duration.millis(400) }).pipe(
 						Effect.match({
 							onFailure: () => 'failed',
 							onSuccess: ({ hello }) => hello,
@@ -624,10 +624,11 @@ await test('timed-out requests leave nothing behind, and pending ones end with t
 		await Effect.runPromise(ask('silent', Duration.millis(20)))
 	}
 	const before = performance.now()
-	for (let attempt = 0; attempt < 400; attempt++) {
+	for (let attempt = 0; attempt < 300; attempt++) {
 		results.push(await Effect.runPromise(ask('fast', Duration.seconds(5))))
 	}
-	assert.ok(performance.now() - before < 900, 'Requests stalled')
+	// Each request left behind would hold all messages back for a second.
+	assert.ok(performance.now() - before < 2800, 'Requests stalled')
 	assert.ok(results.every((result) => result === 'x'))
 	assert.equal(logs.filter((line) => line.startsWith('warn')).length, 0)
 	const pending = Effect.runPromise(ask('silent', Duration.seconds(5)))

@@ -14,6 +14,7 @@ import {
 	type ConfigSource,
 	type ConfigDependency,
 } from './settings.ts'
+import { DefaultSend, type SendStrategy } from './send.ts'
 import { ModuleBase, type Make } from './module-base.ts'
 import { toUpgradeScript, type Upgrade } from './upgrades.ts'
 
@@ -23,6 +24,8 @@ type Definition<S extends Form, R> = {
 	readonly make: Make<R | ConfigDependency<S>>
 	readonly upgrades?: readonly Upgrade[]
 	readonly options?: Partial<InstanceBaseOptions>
+	// When variables are sent, for domains that do not choose themselves. Defaults to at most every 50 ms.
+	readonly send?: SendStrategy
 }
 
 export const Module = {
@@ -35,6 +38,7 @@ export const Module = {
 
 export function toCompanion<S extends Form>(spec: Definition<S, Runtime>) {
 	const { config } = spec
+	const make = spec.send ? spec.make.pipe(Effect.provideService(DefaultSend, spec.send)) : spec.make
 	class Instance extends InstanceBase {
 		constructor(internal: unknown) {
 			super(internal)
@@ -46,7 +50,7 @@ export function toCompanion<S extends Form>(spec: Definition<S, Runtime>) {
 		readonly #api = ModuleApi.layer(this, this.#run)
 		readonly #runtime: ManagedRuntime.ManagedRuntime<ModuleApi | ModuleStatus | ModuleBase, never> =
 			ManagedRuntime.make(
-				ModuleBase.layer(config, spec.make, this.#settings).pipe(
+				ModuleBase.layer(config, make, this.#settings).pipe(
 					Layer.provide(webSocketConstructor),
 					Layer.provideMerge(this.#api),
 				),

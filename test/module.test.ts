@@ -6,6 +6,15 @@ import {
 	type CompanionFeedbackDefinitions,
 } from '@companion-module/base'
 import ModuleInstance from '../src/entrypoint.ts'
+import { setTimeout as wait } from 'node:timers/promises'
+
+// Changes that do not come from an action are collected for up to 50 ms.
+// Short steps let the module keep up when the machine is busy.
+const sent = async () => {
+	for (let step = 0; step < 12; step++) {
+		await wait(10)
+	}
+}
 
 async function connect(t: TestContext, config: { target?: number; url?: string } = {}) {
 	let actions: CompanionActionDefinitions<{
@@ -38,6 +47,7 @@ async function connect(t: TestContext, config: { target?: number; url?: string }
 	const instance = new ModuleInstance(host)
 	t.after(async () => instance.destroy())
 	await instance.init(config)
+	await sent()
 
 	const event = { id: 'event', controlId: 'button', surfaceId: undefined }
 	const signal = new AbortController().signal
@@ -115,6 +125,7 @@ await test('the counter publishes only the changed variable after initialization
 	writes.resetCalls()
 	await counter.add(1)
 	await counter.instance.configUpdated({ target: 4 })
+	await sent()
 	await counter.reset()
 	await counter.reset()
 	assert.deepEqual(
@@ -128,9 +139,11 @@ await test('invalid input leaves the last good state intact and a corrected targ
 	await counter.add(5)
 	await counter.add(-1)
 	await counter.instance.configUpdated({ target: 0 })
+	await sent()
 	assert.deepEqual(counter.values, { count: 5, target: 10 })
 	assert.equal(counter.host.updateStatus.mock.calls.at(-1)?.arguments[0], InstanceStatus.BadConfig)
 	await counter.instance.configUpdated({ target: 4 })
+	await sent()
 	assert.equal(counter.host.updateStatus.mock.calls.at(-1)?.arguments[0], InstanceStatus.Ok)
 	assert.equal(await counter.atTarget(), true)
 })
@@ -177,6 +190,7 @@ await test('an invalid initial target leaves actions inactive until a valid conf
 	assert.equal(await counter.atTarget(), false)
 	assert.equal(counter.host.checkFeedbacks.mock.callCount(), 0)
 	await counter.instance.configUpdated({ target: 2 })
+	await sent()
 	await counter.add(2)
 	assert.deepEqual(counter.values, { count: 2, target: 2 })
 	assert.equal(await counter.atTarget(), true)
@@ -189,6 +203,7 @@ await test('each feedback refreshes only when its result changes', async (t) => 
 	await counter.reset()
 	await counter.add(1)
 	await counter.instance.configUpdated({ target: 3 })
+	await sent()
 	assert.deepEqual(
 		calls.calls.map((call) => call.arguments),
 		[[['remaining']]],
@@ -198,6 +213,7 @@ await test('each feedback refreshes only when its result changes', async (t) => 
 	assert.equal(await counter.remaining(), 0)
 	assert.equal(calls.callCount(), 2)
 	await counter.instance.configUpdated({ target: 5 })
+	await sent()
 	assert.equal(await counter.remaining(), 1)
 	assert.deepEqual(
 		calls.calls.map((call) => call.arguments),

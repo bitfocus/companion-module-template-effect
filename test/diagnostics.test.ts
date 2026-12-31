@@ -14,6 +14,7 @@ import {
 	type Transport,
 	action,
 	variables,
+	type SendStrategy,
 } from '../src/module-api/index.ts'
 import { makeSupervisor } from '../src/module-api/connection.ts'
 import { toCompanion, type Runtime } from '../src/module-api/instance.ts'
@@ -21,8 +22,13 @@ import { toCompanion, type Runtime } from '../src/module-api/instance.ts'
 type Make = Effect.Effect<void, never, Runtime>
 
 // A module as its author sees it, with everything it tells the host.
-function start(t: TestContext, make: Make, config: Parameters<typeof Module.configValues>[0] = BaseConfig) {
-	const { Instance } = toCompanion({ config: Module.configValues(config), make })
+function start(
+	t: TestContext,
+	make: Make,
+	config: Parameters<typeof Module.configValues>[0] = BaseConfig,
+	send?: SendStrategy,
+) {
+	const { Instance } = toCompanion({ config: Module.configValues(config), make, send })
 	const statuses: unknown[][] = []
 	const logs: string[] = []
 	const actions: Record<string, { callback: (event: object, context: object) => Promise<unknown> }> = {}
@@ -166,4 +172,26 @@ await test('variables that a domain forgets to return are reported', async (t) =
 	}))
 	const { instance } = start(t, Domain.mount([forgetful]))
 	await assert.rejects(instance.init({}, true), /Domain "Lamp" creates variables but does not return them/)
+})
+
+await test('the module chooses how variables are sent, also for domains of a connection', async (t) => {
+	const strategies: string[] = []
+	const send: SendStrategy = (changes) => {
+		strategies.push('used')
+		return changes
+	}
+	const lamp = (name: string) =>
+		Domain.define({ state: variables(Schema.Struct({ [name]: Schema.Int })) }, ({ state }) => ({
+			name,
+			variables: state,
+		}))
+	const make = Effect.gen(function* () {
+		yield* Domain.mount([lamp('always')])
+		const connection = yield* makeSupervisor({ whileConnected: Domain.mount([lamp('session')]) })
+		yield* connection.replace(Option.some({ key: 'test', open: Effect.succeed({ listen: Effect.never }) }))
+	})
+	const { instance } = start(t, make, BaseConfig, send)
+	await instance.init({}, true)
+	await settle()
+	assert.deepEqual(strategies, ['used', 'used'])
 })

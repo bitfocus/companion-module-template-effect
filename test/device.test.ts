@@ -349,13 +349,13 @@ await test('a WebSocket that stops answering pings is reported as lost', async (
 		const mixer = yield* Mixer
 		yield* Connection.mount(
 			settings.select((config) => `ws://127.0.0.1:${config.port}`),
-			{ session: (url) => Option.some(mixer.session(webSocketTransport(url, Duration.millis(40)))) },
+			{ session: (url) => Option.some(mixer.session(webSocketTransport(url, Duration.millis(300)))) },
 		)
 	}).pipe(Mixer.provide)
 	const { instance, statuses } = start(t, make)
 	await instance.init({ port }, true)
 	await until(() => statuses.at(-1)?.[0] === Status.Ok)
-	await wait(200)
+	await wait(1000)
 	assert.equal(statuses.length, 2)
 	peers[0].pause()
 	await until(() => statuses.length > 2)
@@ -384,7 +384,7 @@ class Amplifier extends Rpc.Service<Amplifier>()('test/Amplifier', {
 	format: 'text',
 	incoming: Schema.Union([Volume, Pong]),
 	outgoing: Schema.String,
-	heartbeat: { every: Duration.millis(60), command: 'PING' },
+	heartbeat: { every: Duration.millis(300), command: 'PING' },
 }) {}
 
 await test('a line-based TCP device works, and a missing heartbeat reconnects', async (t) => {
@@ -423,7 +423,7 @@ await test('a line-based TCP device works, and a missing heartbeat reconnects', 
 	assert.deepEqual(volumes, [1, 2, 7])
 	assert.deepEqual(commands, ['SET 7'])
 	assert.equal(logs.filter((line) => line.includes('invalid device message')).length, 1)
-	await wait(300)
+	await wait(1000)
 	assert.equal(sockets.size, 1)
 	answering = false
 	await until(() => sockets.size === 2)

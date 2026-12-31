@@ -26,7 +26,13 @@ import { makeSupervisor, supervise } from '../src/module-api/connection.ts'
 import { testApi, withDomains } from './api.ts'
 
 // Messages cross a few fibers on their way to a domain.
-const settle = TestClock.adjust(Duration.millis(1)).pipe(Effect.repeat({ times: 5 }), Effect.asVoid)
+// Variables are sent at most every 50 ms.
+const settle = TestClock.adjust(Duration.millis(1)).pipe(
+	Effect.repeat({ times: 5 }),
+	Effect.andThen(TestClock.adjust(Duration.millis(60))),
+	Effect.repeat({ times: 1 }),
+	Effect.asVoid,
+)
 
 function runtime(statuses: Status[]) {
 	return Layer.mergeAll(
@@ -728,7 +734,7 @@ await test('cached controls are ready before the socket opens and discovery can 
 })
 
 await test(
-	'a burst larger than the device event buffer reaches both domains without rebuilding definitions',
+	'a burst larger than the device event buffer reaches both domains in a few batches',
 	{ timeout: Duration.toMillis(Duration.seconds(5)) },
 	async () => {
 		const drained = await Effect.runPromise(Deferred.make<void>())
@@ -778,10 +784,12 @@ await test(
 				socket.receive('{"amount":1}')
 			}
 			socket.receive('{"amount":2}')
-			yield* Deferred.await(drained)
+			while (!(yield* Deferred.isDone(drained))) {
+				yield* settle
+			}
 			assert.deepEqual(values, { count: 1026, updates: 1025, lastAmount: 2, target: 10 })
 			assert.equal(definitions, registered)
-			assert.equal(publications - before, 2050)
+			assert.ok(publications - before < 100, `${publications - before} sends`)
 			assert.equal(saves, 0)
 		})
 		await Effect.runPromise(program.pipe(Effect.provide(live.pipe(Layer.provideMerge(TestClock.layer())))))

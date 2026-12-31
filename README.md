@@ -207,12 +207,49 @@ export const lamp = Domain.define({ state: variables(State), device: Device }, (
 ```
 
 - An `action` has a `run`, a `feedback` a `when`, and a `value` a `read`. Add `options` to any of them, and its input is inferred from that schema.
-- `variables` creates typed variables that remember their latest values, so they can also hold the state. Use `publish` to change them. Only values that changed reach Companion.
-- Use `refresh` for the feedbacks that a change affects.
+- `variables` creates typed variables that remember their latest values, so they can also hold the state.
+- Use `refresh` for the feedbacks that a change affects. They are checked after the variables have been sent.
 - Use `reactions` to publish initial values or follow a stream. They start after registration and stop when the scope closes.
 - Use `Domain.dynamic` when discovery changes the available controls. An action that is already running finishes, even if its controls are rebuilt meanwhile. It can no longer publish variables then, so keep what it changes, and other long-lived state, outside the builder and handle frequent value updates in reactions.
 
 [The counter](src/domains/counter.ts) is a larger example. Import the [public API](src/module-api/index.ts) in module code. The adapter handles SDK callbacks, cancellation and JSON conversion. To answer HTTP requests or record actions, return `{ http, recording }` from `make`.
+
+### Update variables
+
+```ts
+state.publish({ level: 5, muted: false }) // sets every value
+state.update({ level: 5 }) // sets some of them
+state.update(({ level = 0 }) => ({ level: level + 1 })) // from the current value, with nothing in between
+state.read('level') // one value
+state.get // all values, once each has been set
+```
+
+Reading always gives the latest value. Companion only receives values that changed, collected into batches:
+
+- The first change goes out at once, and later ones at most every 50 ms.
+- An action sends its changes before it finishes, so the next action on the same button sees them.
+
+Choose another strategy per domain, or for the whole module with `send` in `Module.define`:
+
+```ts
+variables(Meters, { send: Send.every(Duration.millis(200)) })
+variables(Fader, { send: Send.whenQuiet(Duration.millis(200)) }) // after a pause, or after 1 second at most
+variables(Steps, { send: Send.immediately }) // every change, for triggers that must not miss one
+```
+
+A strategy is a function from the stream of changes to the stream of moments to send, so you can write your own with any `Stream` operator. This one sends mute at once and the rest at most every 100 ms:
+
+```ts
+const urgentMute = (changes: Stream.Stream<Partial<typeof State.Type>>) =>
+	Stream.merge(
+		changes.pipe(Stream.filter((change) => 'muted' in change)),
+		changes.pipe(Send.every(Duration.millis(100))),
+	)
+```
+
+It only decides when to send. Everything that changed since the last time is included, so skipping an element loses nothing. Values wait for the next element though, so a strategy must always let one through after the last change.
+
+In a domain with thousands of variables, prefer `update` and `read`. Their cost does not depend on how many there are. Adding, removing or renaming variables sends the whole list to Companion again, so keep the set stable.
 
 ### Test a domain
 

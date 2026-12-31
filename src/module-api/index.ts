@@ -2,18 +2,9 @@ export { Module, toCompanion } from './instance.ts'
 export { ModuleApi, Status } from './module-api.ts'
 export { ModuleStatus, type StatusItem, type StatusReport, type StatusTracker } from './module-status.ts'
 export { Field } from './fields.ts'
-export {
-	Domain,
-	action,
-	feedback,
-	value,
-	variables,
-	type Action,
-	type DomainValue,
-	type Feedback,
-	type Value,
-	type Variables,
-} from './domain.ts'
+export { Domain, action, feedback, value, type Action, type DomainValue, type Feedback, type Value } from './domain.ts'
+export { variables, type Variables } from './domain-variables.ts'
+export { Send, type SendStrategy } from './send.ts'
 export type { Definitions, Reaction } from './domain-registry.ts'
 export { Upgrade, UpgradeInput } from './upgrades.ts'
 export {

@@ -13,8 +13,11 @@ import {
 	Stream,
 } from 'effect'
 import { Json } from './json.ts'
-import type { Session, Transport } from './connection.ts'
+import type { Transport } from './connection.ts'
 import { ConnectionError } from './connection-error.ts'
+import { ModuleContext } from './module-context.ts'
+import type { Attempt } from './session.ts'
+import type { InvalidSettings } from './settings.ts'
 import { makeSubscribers } from './subscribers.ts'
 
 interface Heartbeat<Output> {
@@ -22,9 +25,23 @@ interface Heartbeat<Output> {
 	readonly command: Output
 }
 
+interface Message {
+	readonly message: string
+}
+
 // JSON is the default. A text protocol decodes and encodes each message as a string.
-type Protocol<Input, Output> = {
-	// The connection counts as lost when nothing at all arrives between two of these.
+type Protocol<Input, Output, Login, C, L> = {
+	/** Where to connect, usually from the settings. `Option.none()` means stay offline. */
+	readonly connect: Effect.Effect<Transport | Option.Option<Transport>, InvalidSettings, C>
+	/** Runs before the session starts. Its result is available as `login`. */
+	readonly login?: (
+		session: LoginSession<NoInfer<Input>, NoInfer<Output>>,
+	) => Effect.Effect<Login, ConnectionError | Message, L>
+	/** Raise it when somebody has to confirm on the remote. Defaults to 10 seconds. */
+	readonly loginTimeout?: Duration.Duration
+	/** What else the session depends on, such as a password. A change reconnects. */
+	readonly dependsOn?: Effect.Effect<unknown, InvalidSettings, C>
+	/** The connection counts as lost when nothing at all arrives between two of these. */
 	readonly heartbeat?: Heartbeat<Output>
 } & (
 	| {
@@ -54,28 +71,29 @@ interface Commands<Input, Output> {
 	readonly request: <A extends Input>(command: Output, options: ReplyOptions<A>) => Effect.Effect<A, SendError>
 }
 
-// A login talks to the device before anything else can. Messages that arrive meanwhile are kept,
-// and delivered in order once the session's controls are mounted.
-export interface HandshakeSession<Input, Output> extends Commands<Input, Output> {
+interface Messages<Input> {
+	// Follow one kind of message.
+	readonly receive: <A extends Input>(schema: Schema.Codec<A, unknown>) => Stream.Stream<A>
+}
+
+// A login talks to the remote before anything else can. Messages that arrive meanwhile are kept,
+// and delivered in order once the domains of the session have started.
+export interface LoginSession<Input, Output> extends Commands<Input, Output> {
 	// The oldest message of this kind that this login has not used yet, or the next one to arrive.
 	readonly next: <A extends Input>(schema: Schema.Codec<A, unknown>) => Effect.Effect<A, ConnectionError>
 }
-export interface SessionOptions<Input, Output> {
-	readonly handshake?: (session: HandshakeSession<Input, Output>) => Effect.Effect<unknown, SendError>
-	readonly handshakeTimeout?: Duration.Duration
-}
 
-export interface RpcClient<Input, Output> extends Commands<Input, Output> {
-	// Follow one kind of message. Subscriptions survive reconnects.
-	readonly receive: <A extends Input>(schema: Schema.Codec<A, unknown>) => Stream.Stream<A>
-	// Speak this protocol over a transport.
-	readonly session: (transport: Transport, options?: SessionOptions<Input, Output>) => Session
+/** One connection. Everything here belongs to it, and ends with it. */
+export interface RpcSession<Input, Output, Login = void> extends Commands<Input, Output>, Messages<Input> {
+	readonly address: string
+	/** What the login returned. */
+	readonly login: Login
 }
 
 const replyTimeout = Duration.seconds(5)
 const writeTimeout = Duration.seconds(10)
 const connectTimeout = Duration.seconds(10)
-const loginTimeout = Duration.seconds(10)
+const defaultLoginTimeout = Duration.seconds(10)
 const inboxCapacity = 4096
 const maxReasons = 20
 // Setup should finish long before this. It bounds memory when it does not.
@@ -87,7 +105,10 @@ const lost = (message: string) => new ConnectionError({ kind: 'transient', messa
 const offline = lost('The device is disconnected.')
 const failAfter = (duration: Duration.Duration, message: string) =>
 	Effect.timeoutOrElse({ duration, orElse: () => lost(message) })
-const invalidCommand = ({ message }: Schema.SchemaError) => new ConnectionError({ kind: 'configuration', message })
+const isConnectionError = Schema.is(ConnectionError)
+// Retrying does not help when the module or its settings are wrong.
+const asConnectionError = (error: ConnectionError | Message) =>
+	isConnectionError(error) ? error : new ConnectionError({ kind: 'configuration', message: error.message })
 
 // A request takes its reply, so a login does not see the same message again.
 interface Arrival<Input> {
@@ -95,7 +116,7 @@ interface Arrival<Input> {
 	used: boolean
 }
 
-function codec<Input, Output>(protocol: Protocol<Input, Output>) {
+function codec<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, Login, C, L>) {
 	return protocol.format === 'text'
 		? {
 				parse: Schema.decodeUnknownEffect(protocol.incoming),
@@ -104,17 +125,28 @@ function codec<Input, Output>(protocol: Protocol<Input, Output>) {
 		: { parse: Json.parse(protocol.incoming), encode: Json.stringify(protocol.outgoing) }
 }
 
-export const makeClient = Effect.fn('Rpc.makeClient')(function* <Input, Output>(protocol: Protocol<Input, Output>) {
+const receiveFrom =
+	<Input>(subscribers: ReturnType<typeof makeSubscribers<Input>>): Messages<Input>['receive'] =>
+	<A extends Input>(schema: Schema.Codec<A, unknown>) => {
+		const accepts = Schema.is(schema)
+		return Stream.unwrap(
+			Effect.map(
+				subscribers.queue((input): input is A => accepts(input)),
+				Stream.fromQueue,
+			),
+		)
+	}
+
+// What outlives a single session.
+const makeHub = <Input, Output, Login>() => ({
+	current: Option.none<RpcSession<Input, Output, Login>>(),
+	subscribers: makeSubscribers<Input>(),
+})
+type Hub<Input, Output, Login> = ReturnType<typeof makeHub<Input, Output, Login>>
+
+function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, Login, C, L>) {
 	const { parse, encode } = codec(protocol)
-	const subscribers = makeSubscribers<Input>()
-	// The newest open session sends. When it closes, an older one that is still open takes over.
-	const sessions: Commands<Input, Output>[] = []
-	let closed = false
-	yield* Effect.addFinalizer(() =>
-		Effect.sync(() => {
-			closed = true
-		}),
-	)
+	const { login, loginTimeout = defaultLoginTimeout, heartbeat } = protocol
 
 	const makeReader = () => {
 		const reasons = new Set<string>()
@@ -143,25 +175,14 @@ export const makeClient = Effect.fn('Rpc.makeClient')(function* <Input, Output>(
 			)
 	}
 
-	const open = Effect.fn('Rpc.open')(function* (
-		transport: Transport,
-		{ handshake, handshakeTimeout = loginTimeout }: SessionOptions<Input, Output>,
-	) {
-		// Effect.provide(layer) closes the layer when make returns, which would lose every message.
-		if (closed) {
-			return yield* Effect.die(
-				new Error(
-					'The device is already closed. Provide it in make with its own provide, such as Device.provide.',
-				),
-			)
-		}
+	return Effect.fn('Rpc.open')(function* (transport: Transport, hub: Hub<Input, Output, Login>) {
 		const scope = yield* Effect.scope
 		const { listen, write } = yield* transport.open.pipe(failAfter(connectTimeout, 'Connection timed out'))
 		const ended = yield* Deferred.make<never, ConnectionError>()
 		let received = 0
 
 		// Pending requests hear a reply as soon as it arrives. Everybody else waits for listen, which runs
-		// once the login has finished and the session's controls are mounted. Until then nothing is
+		// once the login has finished and the session's domains have started. Until then nothing is
 		// turned away, since a full queue would also hold back the reply that setup is waiting for.
 		const replies = makeSubscribers<Arrival<Input>, ConnectionError>()
 		// Replacing the session or missing a heartbeat also has to end whatever is still waiting.
@@ -281,7 +302,10 @@ export const makeClient = Effect.fn('Rpc.makeClient')(function* <Input, Output>(
 		}
 
 		const skipped: Arrival<Input>[] = []
-		if (handshake) {
+		let loginResult: Login | undefined
+		// Without a login, the type of its result is void.
+		const isResult = (result: Login | undefined): result is Login => !login || result === loginResult
+		if (login) {
 			const next = Effect.fn('Rpc.next')(function* <A extends Input>(schema: Schema.Codec<A, unknown>) {
 				const accepts = Schema.is(schema)
 				for (const [index, { input, used }] of skipped.entries()) {
@@ -298,22 +322,35 @@ export const makeClient = Effect.fn('Rpc.makeClient')(function* <Input, Output>(
 					skipped.push(arrival)
 				}
 			})
-			yield* handshake({ ...commands, next: (schema) => next(schema) }).pipe(
-				Effect.catchTag('SchemaError', invalidCommand),
+			loginResult = yield* login({ ...commands, next: (schema) => next(schema) }).pipe(
+				Effect.mapError(asConnectionError),
 				Effect.raceFirst(
 					Deferred.await(ended).pipe(Effect.catch((error) => Effect.andThen(Effect.sleep(lastWords), error))),
 				),
-				failAfter(handshakeTimeout, `The login did not finish within ${Duration.format(handshakeTimeout)}.`),
+				failAfter(loginTimeout, `The login did not finish within ${Duration.format(loginTimeout)}.`),
 			)
 		}
+		if (!isResult(loginResult)) {
+			return yield* Effect.die(new Error('The login has no result.'))
+		}
+		const own = makeSubscribers<Input>()
+		const session: RpcSession<Input, Output, Login> = {
+			...commands,
+			receive: receiveFrom(own),
+			address: transport.key,
+			login: loginResult,
+		}
 		yield* Effect.acquireRelease(
-			Effect.sync(() => sessions.push(commands)),
+			Effect.sync(() => {
+				hub.current = Option.some(session)
+			}),
 			() =>
 				Effect.sync(() => {
-					sessions.splice(sessions.indexOf(commands), 1)
+					hub.current = Option.none()
 				}),
 		)
 
+		const publish = (input: Input) => Effect.andThen(hub.subscribers.publish(input), own.publish(input))
 		const deliver = Effect.gen(function* () {
 			// Later messages go to the bounded queue, so a slow module slows the device instead of using up memory.
 			delivering = true
@@ -322,22 +359,22 @@ export const makeClient = Effect.fn('Rpc.makeClient')(function* <Input, Output>(
 				waiting.push(next.value)
 			}
 			for (const { input } of waiting) {
-				yield* subscribers.publish(input)
+				yield* publish(input)
 			}
 			while (true) {
-				yield* subscribers.publish((yield* Queue.take(inbox)).input)
+				yield* publish((yield* Queue.take(inbox)).input)
 			}
 		})
-		const { heartbeat } = protocol
+		const lostConnection = Deferred.await(ended)
 		if (!heartbeat) {
-			return { listen: deliver, lost: Deferred.await(ended) }
+			return { session, listen: deliver, lost: lostConnection }
 		}
 		// The clock runs even while the command itself is stuck behind a blocked write.
 		const beat = Effect.gen(function* () {
 			while (true) {
 				const before = received
 				yield* send(heartbeat.command).pipe(
-					Effect.catchTag('SchemaError', invalidCommand),
+					Effect.mapError(asConnectionError),
 					Effect.andThen(Effect.never),
 					Effect.timeoutOption(heartbeat.every),
 				)
@@ -346,44 +383,49 @@ export const makeClient = Effect.fn('Rpc.makeClient')(function* <Input, Output>(
 				}
 			}
 		})
-		return { listen: Effect.raceFirst(deliver, beat), lost: Deferred.await(ended) }
+		return { session, listen: Effect.raceFirst(deliver, beat), lost: lostConnection }
 	})
+}
 
-	const current = Effect.suspend(() => {
-		const session = sessions.at(-1)
-		return session ? Effect.succeed(session) : offline
-	})
-	const client: RpcClient<Input, Output> = {
-		send: (command) => Effect.flatMap(current, (session) => session.send(command)),
-		request: (command, options) => Effect.flatMap(current, (session) => session.request(command, options)),
-		receive: <A extends Input>(schema: Schema.Codec<A, unknown>) => {
-			const accepts = Schema.is(schema)
-			return Stream.unwrap(
-				Effect.map(
-					subscribers.queue((input): input is A => accepts(input)),
-					Stream.fromQueue,
-				),
-			)
-		},
-		session: (transport, options = {}) => ({
-			key: transport.key,
-			open: open(transport, options),
-			openTimeout: Duration.sum(connectTimeout, options.handshakeTimeout ?? loginTimeout),
-		}),
-	}
-	return client
-})
-
-// Declare one service per device protocol. Each module instance gets its own client.
-// Provide it in the module's make with Device.provide.
-const Service =
+// Describe a remote once. `yield* RemoteSession` is the live session, for domains that a supervisor starts.
+// `RemoteSession.send` and the others work anywhere, and use the session that is open at that moment.
+const SessionClass =
 	<Self>() =>
-	<const Id extends string, Input, Output>(id: Id, protocol: Protocol<Input, Output>) =>
-		class extends Context.Service<Self, RpcClient<Input, Output>>()(id) {
-			static readonly make = makeClient(protocol)
-			// Keeps the client open for as long as the module instance.
-			static readonly provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-				Effect.provideServiceEffect(effect, this, this.make)
+	<const Id extends string, Input, Output, Login = void, C = never, L = never>(
+		id: Id,
+		protocol: Protocol<Input, Output, Login, C, L>,
+	) => {
+		const open = makeOpen(protocol)
+		const hubs = new WeakMap<object, Hub<Input, Output, Login>>()
+		const hub = Effect.map(ModuleContext, (module) => {
+			const existing = hubs.get(module) ?? makeHub<Input, Output, Login>()
+			hubs.set(module, existing)
+			return existing
+		})
+		const current = Effect.flatMap(hub, ({ current }) =>
+			Option.isSome(current) ? Effect.succeed(current.value) : offline,
+		)
+		return class extends Context.Service<Self, RpcSession<Input, Output, Login>>()(id) {
+			static readonly tag: Context.Key<Self, RpcSession<Input, Output, Login>> = this
+			/** Uses the current session. Fails with ConnectionError while offline. */
+			static readonly send = (command: Output) => Effect.flatMap(current, (session) => session.send(command))
+			static readonly request = <A extends Input>(command: Output, options: ReplyOptions<A>) =>
+				Effect.flatMap(current, (session) => session.request(command, options))
+			/** Follows one kind of message across reconnects. */
+			static readonly receive = <A extends Input>(schema: Schema.Codec<A, unknown>) =>
+				Stream.unwrap(Effect.map(hub, ({ subscribers }) => receiveFrom(subscribers)(schema)))
+			static readonly attempt = Effect.gen(function* () {
+				const target = yield* protocol.connect
+				const transport = Option.isOption(target) ? target : Option.some(target)
+				const dependsOn = yield* protocol.dependsOn ?? Effect.void
+				const shared = yield* hub
+				return Option.map(transport, (transport): Attempt<RpcSession<Input, Output, Login>, L> => ({
+					identity: [transport.key, transport.target, dependsOn],
+					open: open(transport, shared),
+					openTimeout: Duration.sum(connectTimeout, protocol.loginTimeout ?? defaultLoginTimeout),
+				}))
+			})
 		}
+	}
 
-export const Rpc = { Service }
+export const Rpc = { Session: SessionClass }

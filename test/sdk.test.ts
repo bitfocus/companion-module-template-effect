@@ -25,6 +25,7 @@ import {
 	actionFields,
 	feedbackFields,
 	action,
+	domain,
 } from '../src/module-api/index.ts'
 import { toCompanion } from '../src/module-api/instance.ts'
 
@@ -168,7 +169,7 @@ await test('lifecycle effects access shared services, configuration, independent
 await test('full definitions compose with domain actions and preserve host context, results and cancellation', async (t) => {
 	const config = Schema.Struct({})
 	const options = Schema.Struct({ name: Field.text({ label: 'Name' }) })
-	const device = Domain.define({}, () => ({
+	const device = domain({
 		name: 'Device',
 		actions: {
 			basic: action({
@@ -220,7 +221,7 @@ await test('full definitions compose with domain actions and preserve host conte
 					definitions: {},
 				}),
 		},
-	}))
+	})
 	let actions: Sdk.CompanionActionDefinitions = {}
 	let feedbacks: Sdk.CompanionFeedbackDefinitions = {}
 	const host = {

@@ -1,20 +1,23 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
 import { Duration, Effect, Option, Schema, SchemaTransformation, Stream, SubscriptionRef } from 'effect'
 import type { WebSocket } from 'ws'
 import {
-	Connection,
 	ConnectionError,
 	Domain,
 	Field,
 	Module,
 	Rpc,
+	Session,
 	Status,
+	Transport,
 	action,
+	domain,
 	variables,
 } from '../src/module-api/index.ts'
-import { makeSupervisor, webSocketTransport } from '../src/module-api/connection.ts'
+import { ModuleContext } from '../src/module-api/module-context.ts'
+import { makeSupervisor } from '../src/module-api/session.ts'
 import { toCompanion, type Runtime } from '../src/module-api/instance.ts'
 import { startModule, tcpServer, until, webSocketServer } from './harness.ts'
 
@@ -28,20 +31,17 @@ const Port = Module.configValues(
 )
 const Hello = Schema.Struct({ hello: Schema.String })
 const Level = Schema.Struct({ level: Schema.Int })
-class Device extends Rpc.Service<Device>()('test/Device', {
+const protocol = {
+	connect: Port.read(({ host, port }) => Transport.webSocket(`ws://${host}:${port}`)),
 	incoming: Schema.Union([Hello, Level]),
 	outgoing: Schema.String,
-}) {}
+}
+class Remote extends Rpc.Session<Remote>()('test/Remote', protocol) {}
 
-type Use = Effect.Effect<void, never, Runtime | Device | (typeof Port)['Identifier']>
-const withDevice = (use: Use) => toCompanion({ config: Port, make: use.pipe(Device.provide) })
-const address = Effect.map(Port, (settings) => settings.select(({ host, port }) => Option.some(`ws://${host}:${port}`)))
-const collect = <A>(stream: Stream.Stream<A>, into: A[]) =>
-	stream.pipe(
-		Stream.runForEach((item) => Effect.sync(() => into.push(item))),
-		Effect.forkScoped({ startImmediately: true }),
-	)
-
+type Make = Effect.Effect<void, never, Runtime | (typeof Port)['Identifier']>
+const run = (t: TestContext, make: Make) => startModule(t, toCompanion({ config: Port, make }))
+const collect = <A, R>(stream: Stream.Stream<A, never, R>, into: A[]) =>
+	stream.pipe(Stream.runForEach((item) => Effect.sync(() => into.push(item))))
 await test('a saved choice from a discovered list survives a restart, and both can be saved together', async (t) => {
 	const inputs = Field.stored(Schema.Array(Schema.String))
 	const Settings = Module.configValues(
@@ -81,26 +81,24 @@ await test('a saved choice from a discovered list survives a restart, and both c
 	assert.deepEqual(saved, [{ inputs: ['cam2'], input: 'cam2' }])
 })
 
-await test('long-running work in whileConnected is called out, and does not hide a lost connection', async (t) => {
+await test('a domain that never finishes starting is called out, and does not hide a lost connection', async (t) => {
 	const { port, connections } = await webSocketServer(t, (socket) => {
 		void wait(1000).then(() => socket.close())
 	})
-	const { instance, statuses, logs } = startModule(
+	class Fixed extends Rpc.Session<Fixed>()('test/Fixed', {
+		...protocol,
+		connect: Effect.succeed(Transport.webSocket(`ws://127.0.0.1:${port}`)),
+	}) {}
+	const { instance, statuses, logs } = run(
 		t,
-		withDevice(
-			Effect.gen(function* () {
-				const device = yield* Device
-				const connection = yield* makeSupervisor({
-					whileConnected: device.receive(Level).pipe(Stream.runDrain),
-					setupWarning: Duration.millis(50),
-				})
-				yield* connection.replace(Option.some(device.session(webSocketTransport(`ws://127.0.0.1:${port}`))))
-			}),
-		),
+		Effect.gen(function* () {
+			const supervisor = yield* makeSupervisor(() => Effect.never, Duration.millis(50))
+			yield* supervisor.replace(yield* Fixed.attempt.pipe(Effect.orDie))
+		}),
 	)
 	await instance.init({}, true)
 	await until(() => connections() > 1)
-	assert.ok(logs.some((line) => line.startsWith('warn') && line.includes('whileConnected')))
+	assert.ok(logs.some((line) => line.startsWith('warn') && line.includes('still starting')))
 	assert.equal(statuses[1][0], Status.ConnectionFailure)
 })
 
@@ -114,24 +112,13 @@ await test('a request made while mounting survives a large state dump', async (t
 		}),
 	)
 	const events: string[] = []
-	const { instance } = startModule(
-		t,
-		withDevice(
-			Effect.gen(function* () {
-				const device = yield* Device
-				yield* Connection.webSocket({
-					client: Device,
-					connectTo: address,
-					whileConnected: device.request('dump', { reply: Hello }).pipe(
-						Effect.map(({ hello }) => {
-							events.push(hello)
-						}),
-						Effect.catchTag('SchemaError', Effect.die),
-					),
-				})
-			}),
-		),
-	)
+	const dump = Effect.gen(function* () {
+		const remote = yield* Remote
+		const { hello } = yield* remote.request('dump', { reply: Hello }).pipe(Effect.orDie)
+		events.push(hello)
+		return domain({ name: 'Dump' })
+	})
+	const { instance } = run(t, Session.supervise({ rpc: Remote, domains: [dump] }))
 	await instance.init({ port }, true)
 	await until(() => events.length === 1)
 })
@@ -140,16 +127,11 @@ await test('a login refused with a close code fails at once with the reason', as
 	const { port, connections } = await webSocketServer(t, (socket) => {
 		socket.on('message', () => socket.close(4401, 'bad password'))
 	})
-	const { instance, statuses } = startModule(
-		t,
-		withDevice(
-			Connection.webSocket({
-				client: Device,
-				connectTo: address,
-				handshake: (session) => Effect.asVoid(session.request('login', { reply: Hello })),
-			}),
-		),
-	)
+	class Login extends Rpc.Session<Login>()('test/Login', {
+		...protocol,
+		login: (session) => session.request('login', { reply: Hello }),
+	}) {}
+	const { instance, statuses } = run(t, Session.supervise({ rpc: Login }))
 	await instance.init({ port }, true)
 	await until(() => statuses.length === 2, 100)
 	await wait(700)
@@ -159,15 +141,11 @@ await test('a login refused with a close code fails at once with the reason', as
 })
 
 await test('an unusable address is a configuration error that stays out of the log', async (t) => {
-	const { instance, statuses, logs } = startModule(
-		t,
-		withDevice(
-			Connection.webSocket({
-				client: Device,
-				connectTo: Port.select(() => Option.some('ws://my device/?token=hunter2')),
-			}),
-		),
-	)
+	class Unusable extends Rpc.Session<Unusable>()('test/Unusable', {
+		...protocol,
+		connect: Effect.succeed(Transport.webSocket('ws://my device/?token=hunter2')),
+	}) {}
+	const { instance, statuses, logs } = run(t, Session.supervise({ rpc: Unusable }))
 	await instance.init({}, true)
 	await until(() => statuses.length === 2)
 	assert.equal(statuses[1][0], Status.BadConfig)
@@ -175,10 +153,7 @@ await test('an unusable address is a configuration error that stays out of the l
 })
 
 await test('a refused WebSocket connection says why', async (t) => {
-	const { instance, statuses } = startModule(
-		t,
-		withDevice(Connection.webSocket({ client: Device, connectTo: address })),
-	)
+	const { instance, statuses } = run(t, Session.supervise({ rpc: Remote }))
 	await instance.init({ port: 9, host: 'localhost' }, true)
 	await until(() => statuses.length >= 2)
 	assert.match(String(statuses[1][1]), /ECONNREFUSED/)
@@ -193,29 +168,18 @@ await test('a late reply is not mistaken for the next one', async (t) => {
 		}),
 	)
 	const results: string[] = []
-	const { instance } = startModule(
-		t,
-		withDevice(
-			Effect.gen(function* () {
-				const device = yield* Device
-				const ask = (command: string) =>
-					device.request(command, { reply: Hello, timeout: Duration.millis(400) }).pipe(
-						Effect.match({
-							onFailure: () => 'failed',
-							onSuccess: ({ hello }) => hello,
-						}),
-						Effect.map((result) => {
-							results.push(result)
-						}),
-					)
-				yield* Connection.webSocket({
-					client: Device,
-					connectTo: address,
-					whileConnected: Effect.andThen(ask('slow'), Effect.andThen(ask('b'), ask('c'))),
-				})
+	const ask = (command: string) =>
+		Remote.request(command, { reply: Hello, timeout: Duration.millis(400) }).pipe(
+			Effect.match({ onFailure: () => 'failed', onSuccess: ({ hello }) => hello }),
+			Effect.map((result) => {
+				results.push(result)
 			}),
-		),
-	)
+		)
+	const asking = domain({
+		name: 'Asking',
+		reactions: [Effect.andThen(ask('slow'), Effect.andThen(ask('b'), ask('c')))],
+	})
+	const { instance } = run(t, Session.supervise({ rpc: Remote, domains: [asking] }))
 	await instance.init({ port }, true)
 	await until(() => results.length === 3)
 	assert.deepEqual(results, ['failed', 'to b', 'to c'])
@@ -225,15 +189,13 @@ await test('settings saved by the module itself also move the connection', async
 	const first = await webSocketServer(t, () => {})
 	const second = await webSocketServer(t, () => {})
 	let move: Effect.Effect<void, Schema.SchemaError> = Effect.void
-	const { instance, statuses } = startModule(
+	const { instance, statuses } = run(
 		t,
-		withDevice(
-			Effect.gen(function* () {
-				const settings = yield* Port
-				move = settings.update((current) => ({ ...current, port: second.port }))
-				yield* Connection.webSocket({ client: Device, connectTo: address })
-			}),
-		),
+		Effect.gen(function* () {
+			const settings = yield* Port
+			move = settings.update((current) => ({ ...current, port: second.port }))
+			yield* Session.supervise({ rpc: Remote })
+		}),
 	)
 	await instance.init({ port: first.port }, true)
 	await until(() => statuses.length === 2)
@@ -253,29 +215,23 @@ const Word = Schema.String.pipe(
 		}),
 	),
 )
-class Speaker extends Rpc.Service<Speaker>()('test/Speaker', {
+class Speaker extends Rpc.Session<Speaker>()('test/Speaker', {
+	connect: Port.read(({ host, port }) => Transport.tcp({ host, port: host === 'bad' ? 70000 : port })),
 	format: 'text',
 	incoming: Word,
 	outgoing: Schema.String,
 	heartbeat: { every: Duration.millis(100), command: 'PING' },
 }) {}
-
-const speaker = (
-	use: (client: (typeof Speaker)['Service']) => Use,
-	whileConnected: Effect.Effect<void> = Effect.void,
-) =>
-	toCompanion({
-		config: Port,
-		make: Effect.gen(function* () {
-			const client = yield* Speaker
-			yield* use(client).pipe(Device.provide)
-			yield* Connection.tcp({
-				client: Speaker,
-				connectTo: Port.select(({ host, port }) => Option.some({ host, port: host === 'bad' ? 70000 : port })),
-				whileConnected,
-			})
-		}).pipe(Speaker.provide),
-	})
+const listening = (words: { word: string }[]) =>
+	Effect.all(
+		[
+			Domain.mount([
+				domain({ name: 'Words', reactions: [collect(Speaker.receive(Schema.toType(Word)), words)] }),
+			]),
+			Session.supervise({ rpc: Speaker }),
+		],
+		{ discard: true },
+	)
 
 await test('a decoder that throws skips its message and keeps the connection', async (t) => {
 	const { port, sockets } = await tcpServer(t, (socket) => {
@@ -283,10 +239,7 @@ await test('a decoder that throws skips its message and keeps the connection', a
 		socket.on('data', () => socket.write('WORD pong\n'))
 	})
 	const words: { word: string }[] = []
-	const { instance, logs } = startModule(
-		t,
-		speaker((client) => Effect.asVoid(collect(client.receive(Schema.toType(Word)), words))),
-	)
+	const { instance, logs } = run(t, listening(words))
 	await instance.init({ port }, true)
 	await until(() => words.length > 0)
 	assert.deepEqual(words[0], { word: 'one' })
@@ -296,24 +249,18 @@ await test('a decoder that throws skips its message and keeps the connection', a
 
 await test('a heartbeat notices a device that stopped reading while a large write is blocked', async (t) => {
 	const { port, sockets } = await tcpServer(t, (socket) => socket.pause())
-	const { instance, statuses } = startModule(
-		t,
-		speaker((client) =>
-			client
-				.send('x'.repeat(20_000_000))
-				.pipe(Effect.ignore, Effect.delay(Duration.millis(60)), Effect.forkScoped, Effect.asVoid),
-		),
-	)
+	const shouting = domain({
+		name: 'Shouting',
+		reactions: [Speaker.send('x'.repeat(20_000_000)).pipe(Effect.ignore)],
+	})
+	const { instance, statuses } = run(t, Session.supervise({ rpc: Speaker, domains: [shouting] }))
 	await instance.init({ port }, true)
 	await until(() => sockets.length > 1)
 	assert.ok(statuses.some(([, message]) => message === 'The device stopped responding.'))
 })
 
 await test('an invalid TCP port waits for new settings', async (t) => {
-	const { instance, statuses } = startModule(
-		t,
-		speaker(() => Effect.void),
-	)
+	const { instance, statuses } = run(t, Session.supervise({ rpc: Speaker }))
 	await instance.init({ host: 'bad' }, true)
 	await until(() => statuses.length === 2)
 	await wait(700)
@@ -329,7 +276,7 @@ await test('an action keeps running when its controls are rebuilt', async (t) =>
 			config: Port,
 			make: Domain.mount([
 				Domain.dynamic(SubscriptionRef.changes(names), (name) =>
-					Domain.define({}, () => ({
+					domain({
 						name: 'Route',
 						actions: {
 							route: action({
@@ -342,7 +289,7 @@ await test('an action keeps running when its controls are rebuilt', async (t) =>
 									),
 							}),
 						},
-					})),
+					}),
 				),
 			]),
 		}),
@@ -369,22 +316,17 @@ await test('a login can wait for messages in any order, for longer than connecti
 		})
 	})
 	const seen: unknown[] = []
-	const { instance, statuses } = startModule(
-		t,
-		withDevice(
-			Connection.webSocket({
-				client: Device,
-				connectTo: address,
-				handshakeTimeout: Duration.seconds(30),
-				handshake: Effect.fn('Test.login')(function* (session) {
-					seen.push((yield* session.next(Hello)).hello)
-					seen.push((yield* session.next(Level)).level)
-					seen.push((yield* session.request('login', { reply: Hello })).hello)
-					seen.push((yield* session.next(Hello)).hello)
-				}),
-			}),
-		),
-	)
+	class Pairing extends Rpc.Session<Pairing>()('test/Pairing', {
+		...protocol,
+		loginTimeout: Duration.seconds(30),
+		login: Effect.fn('Test.login')(function* (session) {
+			seen.push((yield* session.next(Hello)).hello)
+			seen.push((yield* session.next(Level)).level)
+			seen.push((yield* session.request('login', { reply: Hello })).hello)
+			seen.push((yield* session.next(Hello)).hello)
+		}),
+	}) {}
+	const { instance, statuses } = run(t, Session.supervise({ rpc: Pairing }))
 	await instance.init({ port }, true)
 	await until(() => statuses.length === 2)
 	assert.deepEqual(seen, ['greeting', 1, 'reply', 'pushed'])
@@ -393,17 +335,12 @@ await test('a login can wait for messages in any order, for longer than connecti
 
 await test('a login that never finishes says so', async (t) => {
 	const { port } = await webSocketServer(t, () => {})
-	const { instance, statuses } = startModule(
-		t,
-		withDevice(
-			Connection.webSocket({
-				client: Device,
-				connectTo: address,
-				handshakeTimeout: Duration.millis(50),
-				handshake: () => Effect.never,
-			}),
-		),
-	)
+	class Stuck extends Rpc.Session<Stuck>()('test/Stuck', {
+		...protocol,
+		loginTimeout: Duration.millis(50),
+		login: () => Effect.never,
+	}) {}
+	const { instance, statuses } = run(t, Session.supervise({ rpc: Stuck }))
 	await instance.init({ port }, true)
 	await until(() => statuses.length >= 2)
 	assert.deepEqual(statuses[1], [Status.ConnectionFailure, 'The login did not finish within 50ms.'])
@@ -417,59 +354,19 @@ await test('messages a module does not know are warned about once', async (t) =>
 		socket.send('{"level":1}')
 	})
 	const levels: { level: number }[] = []
-	const { instance, logs } = startModule(
+	const { instance, logs } = run(
 		t,
-		withDevice(
-			Effect.gen(function* () {
-				const device = yield* Device
-				yield* collect(device.receive(Level), levels)
-				yield* Connection.webSocket({ client: Device, connectTo: address })
-			}),
+		Effect.all(
+			[
+				Domain.mount([domain({ name: 'Levels', reactions: [collect(Remote.receive(Level), levels)] })]),
+				Session.supervise({ rpc: Remote }),
+			],
+			{ discard: true },
 		),
 	)
 	await instance.init({ port }, true)
 	await until(() => levels.length === 1)
 	assert.equal(logs.filter((line) => line.startsWith('warn')).length, 1)
-})
-
-await test('when one of two connections closes, commands go to the other', async (t) => {
-	const received: string[] = []
-	const peers: WebSocket[] = []
-	const serveNamed = (name: string) =>
-		webSocketServer(t, (socket) => {
-			peers.push(socket)
-			socket.on('message', () => received.push(name))
-		})
-	const main = await serveNamed('main')
-	const backup = await serveNamed('backup')
-	let send: Effect.Effect<void, ConnectionError | Schema.SchemaError> = Effect.void
-	const { instance } = startModule(
-		t,
-		withDevice(
-			Effect.gen(function* () {
-				const device = yield* Device
-				send = device.send('x')
-				yield* Connection.webSocket({
-					client: Device,
-					connectTo: Port.select(() => Option.some(`ws://127.0.0.1:${main.port}`)),
-				})
-				yield* Effect.sleep(Duration.millis(100))
-				yield* Connection.webSocket({
-					client: Device,
-					connectTo: Port.select(({ port }) =>
-						port === 1 ? Option.some(`ws://127.0.0.1:${backup.port}`) : Option.none(),
-					),
-				})
-			}),
-		),
-	)
-	await instance.init({}, true)
-	await until(() => peers.length === 2)
-	await wait(50)
-	await instance.configUpdated({ port: 2 })
-	await Effect.runPromise(send)
-	await until(() => received.length === 1)
-	assert.deepEqual(received, ['main'])
 })
 
 await test('a crash in the recording hook is logged', async (t) => {
@@ -531,18 +428,17 @@ await test('timed-out requests leave nothing behind, and pending ones end with t
 	)
 	const results: string[] = []
 	let ask: (command: string, timeout: Duration.Duration) => Effect.Effect<string> = () => Effect.succeed('')
-	const { instance, statuses, logs } = startModule(
+	const { instance, statuses, logs } = run(
 		t,
-		withDevice(
-			Effect.gen(function* () {
-				const device = yield* Device
-				ask = (command, timeout) =>
-					device
-						.request(command, { reply: Hello, timeout })
-						.pipe(Effect.match({ onFailure: ({ message }) => message, onSuccess: ({ hello }) => hello }))
-				yield* Connection.webSocket({ client: Device, connectTo: address })
-			}),
-		),
+		Effect.gen(function* () {
+			const module = yield* ModuleContext
+			ask = (command, timeout) =>
+				Remote.request(command, { reply: Hello, timeout }).pipe(
+					Effect.match({ onFailure: ({ message }) => message, onSuccess: ({ hello }) => hello }),
+					Effect.provideService(ModuleContext, module),
+				)
+			yield* Session.supervise({ rpc: Remote })
+		}),
 	)
 	await instance.init({ port }, true)
 	await until(() => statuses.length === 2)
@@ -573,19 +469,19 @@ await test('messages stay in order when they keep arriving while setup ends', as
 		}
 	})
 	const levels: { level: number }[] = []
-	const { instance } = startModule(
+	class Fifth extends Rpc.Session<Fifth>()('test/Fifth', {
+		...protocol,
+		login: (session) => session.next(Schema.Struct({ level: Schema.Literal(5) })),
+	}) {}
+	const slowStart = Effect.sleep(Duration.millis(5)).pipe(Effect.as(domain({ name: 'Slow start' })))
+	const { instance } = run(
 		t,
-		withDevice(
-			Effect.gen(function* () {
-				const device = yield* Device
-				yield* collect(device.receive(Level), levels)
-				yield* Connection.webSocket({
-					client: Device,
-					connectTo: address,
-					handshake: (session) => Effect.asVoid(session.next(Schema.Struct({ level: Schema.Literal(5) }))),
-					whileConnected: Effect.sleep(Duration.millis(5)),
-				})
-			}),
+		Effect.all(
+			[
+				Domain.mount([domain({ name: 'Levels', reactions: [collect(Fifth.receive(Level), levels)] })]),
+				Session.supervise({ rpc: Fifth, domains: [slowStart] }),
+			],
+			{ discard: true },
 		),
 	)
 	await instance.init({ port }, true)
@@ -593,37 +489,29 @@ await test('messages stay in order when they keep arriving while setup ends', as
 	assert.ok(levels.every(({ level }, index) => level === (index < 5 ? index : index + 1)))
 })
 
-await test('child fibers started in whileConnected live exactly as long as the connection', async (t) => {
+await test('reactions of a session run exactly as long as the connection', async (t) => {
 	const peers: WebSocket[] = []
 	const { port } = await webSocketServer(t, (socket) => peers.push(socket))
 	let ticks = 0
 	let running = 0
-	const { instance } = startModule(
-		t,
-		withDevice(
-			Connection.webSocket({
-				client: Device,
-				connectTo: address,
-				whileConnected: Effect.sync(() => {
-					running++
-				}).pipe(
-					Effect.andThen(
-						Effect.sync(() => ticks++).pipe(
-							Effect.andThen(Effect.sleep(Duration.millis(5))),
-							Effect.forever,
-						),
-					),
-					Effect.ensuring(
-						Effect.sync(() => {
-							running--
-						}),
-					),
-					Effect.forkChild,
-					Effect.asVoid,
+	const ticking = domain({
+		name: 'Ticking',
+		reactions: [
+			Effect.sync(() => {
+				running++
+			}).pipe(
+				Effect.andThen(
+					Effect.sync(() => ticks++).pipe(Effect.andThen(Effect.sleep(Duration.millis(5))), Effect.forever),
 				),
-			}),
-		),
-	)
+				Effect.ensuring(
+					Effect.sync(() => {
+						running--
+					}),
+				),
+			),
+		],
+	})
+	const { instance } = run(t, Session.supervise({ rpc: Remote, domains: [ticking] }))
 	await instance.init({ port }, true)
 	await until(() => ticks > 5)
 	peers[0].terminate()
@@ -642,18 +530,23 @@ await test('an action from rebuilt controls cannot publish over the new ones', a
 			config: Port,
 			make: Domain.mount([
 				Domain.dynamic(SubscriptionRef.changes(names), (name) =>
-					Domain.define({ state: variables(Schema.Struct({ label: Schema.String })) }, ({ state }) => ({
-						name: 'Route',
-						variables: state,
-						actions: {
-							route: action({
-								name,
-								run: () =>
-									Effect.andThen(Effect.sleep(Duration.millis(60)), state.publish({ label: name })),
-							}),
-						},
-						reactions: [state.publish({ label: name })],
-					})),
+					Effect.map(variables(Schema.Struct({ label: Schema.String })), (state) =>
+						domain({
+							name: 'Route',
+							variables: state,
+							actions: {
+								route: action({
+									name,
+									run: () =>
+										Effect.andThen(
+											Effect.sleep(Duration.millis(60)),
+											state.publish({ label: name }),
+										),
+								}),
+							},
+							reactions: [state.publish({ label: name })],
+						}),
+					),
 				),
 			]),
 		}),
@@ -671,17 +564,15 @@ await test('a form save that finishes late does not undo a newer save by the mod
 	const b = await webSocketServer(t, () => {})
 	const c = await webSocketServer(t, () => {})
 	let save: Effect.Effect<void, Schema.SchemaError> = Effect.void
-	const { instance, statuses } = startModule(
+	const { instance, statuses } = run(
 		t,
-		withDevice(
-			Effect.gen(function* () {
-				const settings = yield* Port
-				save = settings.update((current) => ({ ...current, port: c.port }))
-				// Listeners run in order, so this one delays the connection behind it.
-				yield* settings.onConfigure(() => Effect.sleep(Duration.millis(80)))
-				yield* Connection.webSocket({ client: Device, connectTo: address })
-			}),
-		),
+		Effect.gen(function* () {
+			const settings = yield* Port
+			save = settings.update((current) => ({ ...current, port: c.port }))
+			// Listeners run in order, so this one delays the connection behind it.
+			yield* settings.onConfigure(() => Effect.sleep(Duration.millis(80)))
+			yield* Session.supervise({ rpc: Remote })
+		}),
 	)
 	await instance.init({ port: a.port }, true)
 	await until(() => statuses.length === 2)
@@ -695,16 +586,11 @@ await test('a form save that finishes late does not undo a newer save by the mod
 
 await test('a connection lost during a login is noticed while the login waits for something else', async (t) => {
 	const { port } = await webSocketServer(t, (socket) => socket.close(4401, 'No access'))
-	const { instance, statuses } = startModule(
-		t,
-		withDevice(
-			Connection.webSocket({
-				client: Device,
-				connectTo: address,
-				handshake: () => Effect.sleep(Duration.seconds(5)),
-			}),
-		),
-	)
+	class Waiting extends Rpc.Session<Waiting>()('test/Waiting', {
+		...protocol,
+		login: () => Effect.sleep(Duration.seconds(5)),
+	}) {}
+	const { instance, statuses } = run(t, Session.supervise({ rpc: Waiting }))
 	await instance.init({ port }, true)
 	await until(() => statuses.length === 2, 100)
 	assert.equal(statuses[1][0], Status.AuthenticationFailure)
@@ -715,20 +601,15 @@ await test('a refusal that arrives just before the connection closes still count
 		socket.send('{"hello":"denied"}')
 		socket.close(1000)
 	})
-	const { instance, statuses } = startModule(
-		t,
-		withDevice(
-			Connection.webSocket({
-				client: Device,
-				connectTo: address,
-				handshake: Effect.fn('Test.login')(function* (session) {
-					const { hello } = yield* session.next(Hello)
-					yield* Effect.sleep(Duration.millis(10))
-					return yield* new ConnectionError({ kind: 'authentication', message: hello })
-				}),
-			}),
-		),
-	)
+	class Refused extends Rpc.Session<Refused>()('test/Refused', {
+		...protocol,
+		login: Effect.fn('Test.login')(function* (session) {
+			const { hello } = yield* session.next(Hello)
+			yield* Effect.sleep(Duration.millis(10))
+			return yield* new ConnectionError({ kind: 'authentication', message: hello })
+		}),
+	}) {}
+	const { instance, statuses } = run(t, Session.supervise({ rpc: Refused }))
 	await instance.init({ port }, true)
 	await until(() => statuses.length === 2)
 	assert.deepEqual(statuses[1], [Status.AuthenticationFailure, 'denied'])
@@ -740,10 +621,7 @@ await test('a decoder that keeps throwing is reported once', async (t) => {
 		socket.on('data', () => socket.write('WORD pong\n'))
 	})
 	const words: { word: string }[] = []
-	const { instance, logs } = startModule(
-		t,
-		speaker((client) => Effect.asVoid(collect(client.receive(Schema.toType(Word)), words))),
-	)
+	const { instance, logs } = run(t, listening(words))
 	await instance.init({ port }, true)
 	await until(() => words.length > 0)
 	assert.equal(logs.filter((line) => line.startsWith('error')).length, 1)

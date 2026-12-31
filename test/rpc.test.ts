@@ -2,10 +2,21 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
-import { Deferred, Duration, Effect, Option, Redacted, Schema, SchemaTransformation, Stream } from 'effect'
+import { Deferred, Duration, Effect, Redacted, Schema, SchemaTransformation, Stream } from 'effect'
 import { WebSocketServer, type WebSocket } from 'ws'
-import { Connection, ConnectionError, Field, Module, Rpc, Status } from '../src/module-api/index.ts'
+import {
+	ConnectionError,
+	Domain,
+	Field,
+	Module,
+	Rpc,
+	Session,
+	Status,
+	Transport,
+	domain,
+} from '../src/module-api/index.ts'
 import { webSocketTransport } from '../src/module-api/connection.ts'
+import type { ModuleContext } from '../src/module-api/module-context.ts'
 import { messageSplitter } from '../src/module-api/tcp.ts'
 import { toCompanion, type Runtime } from '../src/module-api/instance.ts'
 import { startModule, tcpServer, until, webSocketServer } from './harness.ts'
@@ -18,11 +29,6 @@ const Command = Schema.Struct({
 	seq: Schema.optionalKey(Schema.Int),
 	password: Schema.optionalKey(Schema.String),
 })
-class Mixer extends Rpc.Service<Mixer>()('test/Mixer', {
-	incoming: Schema.Union([LoginResult, Reply, Level]),
-	outgoing: Command,
-}) {}
-
 const ConfigValues = Module.configValues(
 	Effect.succeed(
 		Schema.Struct({
@@ -31,6 +37,13 @@ const ConfigValues = Module.configValues(
 		}),
 	),
 )
+
+const protocol = {
+	connect: ConfigValues.read(({ port }) => Transport.webSocket(`ws://127.0.0.1:${port}`)),
+	incoming: Schema.Union([LoginResult, Reply, Level]),
+	outgoing: Command,
+}
+class Mixer extends Rpc.Session<Mixer>()('test/Mixer', protocol) {}
 
 type Make = Effect.Effect<void, never, Runtime | (typeof ConfigValues)['Identifier']>
 const start = (t: TestContext, make: Make) => startModule(t, toCompanion({ config: ConfigValues, make }))
@@ -52,38 +65,43 @@ await test('a login runs before the session, and messages that arrive with the r
 		}),
 	)
 	const offline: string[] = []
-	const make = Effect.gen(function* () {
-		const mixer = yield* Mixer
-		const follow = (name: string) =>
-			mixer.receive(Level).pipe(
-				Stream.runForEach(({ level }) => Effect.sync(() => levels.push(name + level))),
-				Effect.forkScoped({ startImmediately: true }),
-			)
-		yield* follow('always ')
-		yield* Connection.webSocket({
-			client: Mixer,
-			connectTo: ConfigValues.select(({ port, password }) =>
-				Option.some({ url: `ws://127.0.0.1:${port}`, password }),
-			),
-			handshake: Effect.fn('Test.login')(function* (session, { password }) {
-				offline.push((yield* Effect.flip(mixer.send({ op: 'early' })).pipe(Effect.orDie)).message)
-				const { login } = yield* session.request(
-					{ op: 'login', password: Redacted.value(password) },
-					{ reply: LoginResult },
-				)
-				if (!login) {
-					return yield* new ConnectionError({ kind: 'authentication', message: 'Wrong password' })
-				}
-			}),
-			whileConnected: follow('session '),
-		})
-	}).pipe(Mixer.provide)
+	const firmware: string[] = []
+	// What another domain would see while the login is still running.
+	let sendEarly: Effect.Effect<string, never, ModuleContext> = Effect.succeed('')
+	class Guarded extends Rpc.Session<Guarded>()('test/Guarded', {
+		...protocol,
+		dependsOn: ConfigValues.read(({ password }) => password),
+		login: Effect.fn('Test.login')(function* (session) {
+			offline.push(yield* Effect.suspend(() => sendEarly))
+			const password = yield* ConfigValues.read((config) => Redacted.value(config.password))
+			const { login } = yield* session.request({ op: 'login', password }, { reply: LoginResult })
+			if (!login) {
+				return yield* new ConnectionError({ kind: 'authentication', message: 'Wrong password' })
+			}
+			return { firmware: '1.2' }
+		}),
+	}) {}
+	sendEarly = Guarded.send({ op: 'early' }).pipe(
+		Effect.match({ onFailure: ({ message }) => message, onSuccess: () => 'sent' }),
+	)
+	const note = (name: string) =>
+		Stream.runForEach(({ level }: typeof Level.Type) => Effect.sync(() => levels.push(name + level)))
+	const always = domain({ name: 'Always', reactions: [Guarded.receive(Level).pipe(note('always '))] })
+	const during = Effect.gen(function* () {
+		const session = yield* Guarded
+		firmware.push(session.login.firmware)
+		return domain({ name: 'During', reactions: [session.receive(Level).pipe(note('session '))] })
+	})
+	const make = Effect.all([Domain.mount([always]), Session.supervise({ rpc: Guarded, domains: [during] })], {
+		discard: true,
+	})
 	const { instance, statuses } = start(t, make)
 	await instance.init({ port }, true, { password: 'secret' })
 	await until(() => levels.length === 4)
 	assert.deepEqual(levels.toSorted(), ['always 1', 'always 2', 'session 1', 'session 2'])
 	assert.deepEqual(passwords, [['login', 'secret']])
 	assert.deepEqual(offline, ['The device is disconnected.'])
+	assert.deepEqual(firmware, ['1.2'])
 	assert.deepEqual(
 		statuses.map(([status]) => status),
 		[Status.Connecting, Status.Ok],
@@ -99,17 +117,17 @@ await test('a rejected login stops retrying and reports an authentication failur
 		connections++
 		listenTo(socket, () => socket.send('{"login":false}'))
 	})
-	const make = Connection.webSocket({
-		client: Mixer,
-		connectTo: ConfigValues.select((config) => Option.some(`ws://127.0.0.1:${config.port}`)),
-		handshake: Effect.fn('Test.login')(function* (session) {
+	class Denied extends Rpc.Session<Denied>()('test/Denied', {
+		...protocol,
+		login: Effect.fn('Test.login')(function* (session) {
 			yield* session.send({ op: 'login' })
 			if (!(yield* session.next(LoginResult)).login) {
 				return yield* new ConnectionError({ kind: 'authentication', message: 'Wrong password' })
 			}
 		}),
-		whileConnected: Effect.sync(() => assert.fail('Mounted without a login')),
-	}).pipe(Mixer.provide)
+	}) {}
+	const early = Effect.sync(() => assert.fail('Started without a login'))
+	const make = Session.supervise({ rpc: Denied, domains: [early] })
 	const { instance, statuses } = start(t, make)
 	await instance.init({ port }, true)
 	await until(() => statuses.length === 2)
@@ -120,7 +138,8 @@ await test('a rejected login stops retrying and reports an authentication failur
 
 await test('requests match replies by ID, keep their order without one, and fail when the connection drops', async (t) => {
 	const waiting: number[] = []
-	const { port } = await webSocketServer(t, (socket) =>
+	const { port } = await webSocketServer(t, (socket) => {
+		socket.send('{"level":0}')
 		listenTo(socket, ({ op, seq }) => {
 			if (op === 'drop') {
 				socket.terminate()
@@ -134,38 +153,28 @@ await test('requests match replies by ID, keep their order without one, and fail
 			} else if (op !== 'silent') {
 				void wait(op === 'slow' ? 30 : 0).then(() => socket.send(JSON.stringify({ seq: 0, value: op })))
 			}
-		}),
-	)
+		})
+	})
 	const results: unknown[] = []
 	const done = await Effect.runPromise(Deferred.make<void>())
-	const make = Effect.gen(function* () {
-		const mixer = yield* Mixer
-		const swap = (seq: number) =>
-			mixer.request({ op: 'swap', seq }, { reply: Reply, matching: (reply) => reply.seq === seq })
-		const ask = (op: string) => mixer.request({ op }, { reply: Reply })
-		const exercise = Effect.gen(function* () {
-			const swapped = yield* Effect.all([swap(1), swap(2)], { concurrency: 'unbounded' })
-			const ordered = yield* Effect.all([ask('slow'), ask('fast')], { concurrency: 'unbounded' })
-			results.push(...[...swapped, ...ordered].map(({ value }) => value))
-			const silent = mixer.request({ op: 'silent' }, { reply: Reply, timeout: Duration.millis(40) })
-			results.push((yield* Effect.flip(silent)).message)
-			results.push((yield* Effect.flip(ask('drop'))).message)
-			yield* Deferred.succeed(done, undefined)
-		}).pipe(Effect.catchCause((cause) => Effect.logError('Failed', cause)))
-		const scope = yield* Effect.scope
-		let started = false
-		yield* Connection.webSocket({
-			client: Mixer,
-			connectTo: ConfigValues.select((config) => Option.some(`ws://127.0.0.1:${config.port}`)),
-			whileConnected: Effect.suspend(() => {
-				if (started) {
-					return Effect.void
-				}
-				started = true
-				return Effect.asVoid(Effect.forkIn(exercise, scope))
-			}),
-		})
-	}).pipe(Mixer.provide)
+	const swap = (seq: number) =>
+		Mixer.request({ op: 'swap', seq }, { reply: Reply, matching: (reply) => reply.seq === seq })
+	const ask = (op: string) => Mixer.request({ op }, { reply: Reply })
+	const exercise = Effect.gen(function* () {
+		const swapped = yield* Effect.all([swap(1), swap(2)], { concurrency: 'unbounded' })
+		const ordered = yield* Effect.all([ask('slow'), ask('fast')], { concurrency: 'unbounded' })
+		results.push(...[...swapped, ...ordered].map(({ value }) => value))
+		const silent = Mixer.request({ op: 'silent' }, { reply: Reply, timeout: Duration.millis(40) })
+		results.push((yield* Effect.flip(silent)).message)
+		results.push((yield* Effect.flip(ask('drop'))).message)
+		yield* Deferred.succeed(done, undefined)
+	}).pipe(Effect.catchCause((cause) => Effect.logError('Failed', cause)))
+	// Started once, by a domain that outlives the session.
+	const connected = domain({
+		name: 'Exercise',
+		reactions: [Mixer.receive(Level).pipe(Stream.take(1), Stream.runDrain, Effect.andThen(exercise))],
+	})
+	const make = Effect.all([Domain.mount([connected]), Session.supervise({ rpc: Mixer })], { discard: true })
 	const { instance } = start(t, make)
 	await instance.init({ port }, true)
 	await Effect.runPromise(Deferred.await(done).pipe(Effect.timeout(Duration.seconds(3))))
@@ -179,7 +188,7 @@ await test('requests match replies by ID, keep their order without one, and fail
 	])
 })
 
-await test('a session can ask for its state while it is being mounted', async (t) => {
+await test('a domain can ask for the state of the session while it starts', async (t) => {
 	const { port } = await webSocketServer(t, (socket) =>
 		listenTo(socket, () => {
 			socket.send('{"level":5}')
@@ -187,23 +196,18 @@ await test('a session can ask for its state while it is being mounted', async (t
 		}),
 	)
 	const events: unknown[] = []
-	const make = Effect.gen(function* () {
-		const mixer = yield* Mixer
-		yield* Connection.webSocket({
-			client: Mixer,
-			connectTo: ConfigValues.select((config) => Option.some(`ws://127.0.0.1:${config.port}`)),
-			whileConnected: Effect.gen(function* () {
-				const { value } = yield* mixer
-					.request({ op: 'state' }, { reply: Reply })
-					.pipe(Effect.catchTag('SchemaError', Effect.die))
-				events.push(value)
-				yield* mixer.receive(Level).pipe(
-					Stream.runForEach(({ level }) => Effect.sync(() => events.push(level))),
-					Effect.forkScoped({ startImmediately: true }),
-				)
-			}),
+	const loading = Effect.gen(function* () {
+		const session = yield* Mixer
+		const { value } = yield* session.request({ op: 'state' }, { reply: Reply }).pipe(Effect.orDie)
+		events.push(value)
+		return domain({
+			name: 'Loading',
+			reactions: [
+				session.receive(Level).pipe(Stream.runForEach(({ level }) => Effect.sync(() => events.push(level)))),
+			],
 		})
-	}).pipe(Mixer.provide)
+	})
+	const make = Session.supervise({ rpc: Mixer, domains: [loading] })
 	const { instance } = start(t, make)
 	await instance.init({ port }, true)
 	await until(() => events.length === 2)
@@ -218,21 +222,14 @@ await test('a stuck subscriber loses its oldest messages without stopping the ot
 		}
 	})
 	const seen: number[] = []
-	const make = Effect.gen(function* () {
-		const mixer = yield* Mixer
-		yield* mixer.receive(Level).pipe(
-			Stream.runForEach(() => Effect.never),
-			Effect.forkScoped({ startImmediately: true }),
-		)
-		yield* mixer.receive(Level).pipe(
-			Stream.runForEach(({ level }) => Effect.sync(() => seen.push(level))),
-			Effect.forkScoped({ startImmediately: true }),
-		)
-		yield* Connection.webSocket({
-			client: Mixer,
-			connectTo: ConfigValues.select((config) => Option.some(`ws://127.0.0.1:${config.port}`)),
-		})
-	}).pipe(Mixer.provide)
+	const both = domain({
+		name: 'Both',
+		reactions: [
+			Mixer.receive(Level).pipe(Stream.runForEach(() => Effect.never)),
+			Mixer.receive(Level).pipe(Stream.runForEach(({ level }) => Effect.sync(() => seen.push(level)))),
+		],
+	})
+	const make = Effect.all([Domain.mount([both]), Session.supervise({ rpc: Mixer })], { discard: true })
 	const { instance, logs } = start(t, make)
 	await instance.init({ port }, true)
 	await until(() => seen.length === total)
@@ -262,15 +259,16 @@ await test('a refused WebSocket login is an authentication failure, and headers 
 	})
 	const address = server.address()
 	assert.ok(address && typeof address === 'object')
-	const make = Connection.webSocket({
-		client: Mixer,
-		connectTo: ConfigValues.select(({ port, password }) =>
-			Option.some({
+	class Bearer extends Rpc.Session<Bearer>()('test/Bearer', {
+		...protocol,
+		connect: ConfigValues.read(({ port, password }) =>
+			Transport.webSocket({
 				url: `ws://127.0.0.1:${port}`,
 				headers: { authorization: 'Bearer ' + Redacted.value(password) },
 			}),
 		),
-	}).pipe(Mixer.provide)
+	}) {}
+	const make = Session.supervise({ rpc: Bearer })
 	const { instance, statuses } = start(t, make)
 	await instance.init({ port: address.port }, true, { password: 'wrong' })
 	await until(() => statuses.length === 2)
@@ -285,14 +283,13 @@ await test('a refused WebSocket login is an authentication failure, and headers 
 await test('a WebSocket that stops answering pings is reported as lost', async (t) => {
 	const peers: WebSocket[] = []
 	const { port } = await webSocketServer(t, (socket) => peers.push(socket))
-	const make = Effect.gen(function* () {
-		const settings = yield* ConfigValues
-		const mixer = yield* Mixer
-		yield* Connection.mount(
-			settings.select((config) => `ws://127.0.0.1:${config.port}`),
-			{ session: (url) => Option.some(mixer.session(webSocketTransport(url, Duration.millis(300)))) },
-		)
-	}).pipe(Mixer.provide)
+	class Pinged extends Rpc.Session<Pinged>()('test/Pinged', {
+		...protocol,
+		connect: ConfigValues.read((config) =>
+			webSocketTransport(`ws://127.0.0.1:${config.port}`, Duration.millis(300)),
+		),
+	}) {}
+	const make = Session.supervise({ rpc: Pinged })
 	const { instance, statuses } = start(t, make)
 	await instance.init({ port }, true)
 	await until(() => statuses.at(-1)?.[0] === Status.Ok)
@@ -321,7 +318,8 @@ const Volume = Schema.String.check(Schema.isPattern(/^VOL \d+$/)).pipe(
 	),
 )
 const Pong = Schema.Literal('PONG')
-class Amplifier extends Rpc.Service<Amplifier>()('test/Amplifier', {
+class Amplifier extends Rpc.Session<Amplifier>()('test/Amplifier', {
+	connect: ConfigValues.read(({ port }) => Transport.tcp({ host: '127.0.0.1', port })),
 	format: 'text',
 	incoming: Schema.Union([Volume, Pong]),
 	outgoing: Schema.String,
@@ -346,18 +344,18 @@ await test('a line-based TCP device works, and a missing heartbeat reconnects', 
 		})
 	})
 	const volumes: number[] = []
-	const make = Effect.gen(function* () {
-		const amplifier = yield* Amplifier
-		yield* amplifier.receive(Schema.toType(Volume)).pipe(
-			Stream.runForEach(({ volume }) => Effect.sync(() => volumes.push(volume))),
-			Effect.forkScoped({ startImmediately: true }),
-		)
-		yield* Connection.tcp({
-			client: Amplifier,
-			connectTo: ConfigValues.select((config) => Option.some({ host: '127.0.0.1', port: config.port })),
-			whileConnected: amplifier.send('SET 7').pipe(Effect.catch((error) => Effect.logError(error.message))),
-		})
-	}).pipe(Amplifier.provide)
+	const following = domain({
+		name: 'Following',
+		reactions: [
+			Amplifier.receive(Schema.toType(Volume)).pipe(
+				Stream.runForEach(({ volume }) => Effect.sync(() => volumes.push(volume))),
+			),
+		],
+	})
+	const setting = domain({ name: 'Setting', reactions: [Amplifier.send('SET 7')] })
+	const make = Effect.all([Domain.mount([following]), Session.supervise({ rpc: Amplifier, domains: [setting] })], {
+		discard: true,
+	})
 	const { instance, statuses, logs } = start(t, make)
 	await instance.init({ port }, true)
 	await until(() => volumes.length === 3)
@@ -372,13 +370,9 @@ await test('a line-based TCP device works, and a missing heartbeat reconnects', 
 })
 
 await test('a refused TCP connection says why and keeps retrying', async (t) => {
-	const { port } = await tcpServer(t, () => {})
-	const make = Connection.tcp({
-		client: Amplifier,
-		connectTo: ConfigValues.select(() => Option.some({ host: '127.0.0.1', port: port === 9 ? 10 : 9 })),
-	}).pipe(Amplifier.provide)
+	const make = Session.supervise({ rpc: Amplifier })
 	const { instance, statuses } = start(t, make)
-	await instance.init({}, true)
+	await instance.init({ port: 9 }, true)
 	await until(() => statuses.length >= 4)
 	assert.match(String(statuses[1][1]), /ECONNREFUSED/)
 	assert.equal(statuses[2][0], Status.Connecting)

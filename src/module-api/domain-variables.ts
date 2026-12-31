@@ -1,5 +1,5 @@
 import type { CompanionVariableValues } from '@companion-module/base'
-import { Effect, Equal, Option, PubSub, type Schema, Semaphore, Stream } from 'effect'
+import { Context, Effect, Equal, Option, PubSub, type Schema, Semaphore, Stream } from 'effect'
 import { Json } from './json.ts'
 import type { ModuleApi } from './module-api.ts'
 import { DefaultSend, Send, type SendStrategy } from './send.ts'
@@ -32,14 +32,15 @@ export interface Variables<S extends VariableSchema> {
 	/** Shows the live value in a button text. */
 	text(key: keyof S['fields'] & string): string
 	/** Checks feedbacks after the values that are still waiting to be sent. */
-	refresh(ids: FeedbackIds): Effect.Effect<void>
+	refresh(...ids: FeedbackIds): Effect.Effect<void>
 	/** Sends values until its fiber is interrupted. */
 	connect(connection: Connection): Effect.Effect<void>
 }
 
-// Finds variables that a domain created but did not return.
-const created = new WeakSet<object>()
-export const isVariables = (value: unknown) => typeof value === 'object' && value !== null && created.has(value)
+// Collects the variables that a domain creates, to find those it does not return.
+export const CreatedVariables = Context.Reference<Set<object> | undefined>('companion/CreatedVariables', {
+	defaultValue: () => undefined,
+})
 
 // Presets are written before the label is known, and it can change later.
 const ownLabel = '$(this-connection:'
@@ -126,7 +127,7 @@ export const variables = Effect.fn('Domain.variables')(function* <S extends Vari
 		update: (change) => Effect.suspend(() => apply(typeof change === 'function' ? change(values) : change)),
 		flush,
 		text: (key) => `${ownLabel}${key})`,
-		refresh: (ids) =>
+		refresh: (...ids) =>
 			Effect.suspend(() => {
 				for (const id of ids) {
 					stale.add(id)
@@ -148,7 +149,7 @@ export const variables = Effect.fn('Domain.variables')(function* <S extends Vari
 			yield* flush
 		}),
 	}
-	created.add(result)
+	;(yield* CreatedVariables)?.add(result)
 	return result
 })
 

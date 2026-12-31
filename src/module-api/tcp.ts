@@ -34,6 +34,7 @@ export function messageSplitter(delimiter: string) {
 
 export const tcpTransport = ({ host, port, delimiter = '\n' }: TcpTarget): Transport => ({
 	key: `${host}:${port}`,
+	target: { host, port, delimiter },
 	open: Effect.gen(function* () {
 		// The connection supervisor owns retries, so the SDK helper must not reconnect as well.
 		const socket = yield* Network.tcp(host, port, { reconnect: false }).pipe(Effect.mapError(networkError))

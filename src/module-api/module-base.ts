@@ -10,6 +10,7 @@ import {
 	type SettingsState,
 } from './settings.ts'
 import { ModuleApi, Status } from './module-api.ts'
+import { ModuleContext } from './module-context.ts'
 import { ModuleStatus } from './module-status.ts'
 
 type Services = ModuleApi | ModuleStatus
@@ -43,12 +44,17 @@ export class ModuleBase extends Context.Service<
 				const status = yield* ModuleStatus
 				const badConfig = yield* status.create(Status.BadConfig)
 				const ref = state ?? (yield* makeSettingsState<C>())
-				const { settings, accept, notify } = yield* makeSettings(config.schema, ref)
+				const { settings, accept, notify, updated } = yield* makeSettings(config.schema, ref)
 				const domains = yield* DomainRegistry.make
 				const hooks =
 					(yield* make.pipe(
 						Effect.provideService(config, settings),
 						Effect.provideService(DomainRegistry, domains),
+						Effect.provideService(ModuleContext, {
+							onConfigure: (listener) => settings.onConfigure(listener),
+							isConfigured: Effect.map(settings.get, Option.isSome),
+							updated,
+						}),
 					)) ?? {}
 				const lock = yield* Semaphore.make(1)
 				const configure = Effect.fn('ModuleBase.configure')(function* (input: unknown) {

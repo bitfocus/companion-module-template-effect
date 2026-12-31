@@ -1,7 +1,8 @@
 import type { Socket } from 'effect/socket'
 import { InstanceBase, type InstanceBaseOptions, type JsonObject } from '@companion-module/base'
-import { Effect, Layer, ManagedRuntime, Predicate, type Scope, SubscriptionRef } from 'effect'
+import { Effect, Layer, ManagedRuntime, Predicate, SubscriptionRef } from 'effect'
 import { webSocketConstructor } from './connection.ts'
+import type { DomainServices } from './domain.ts'
 import type { DomainRegistry } from './domain-registry.ts'
 import { configFields, type Form } from './fields.ts'
 import type { ModuleStatus } from './module-status.ts'
@@ -18,7 +19,7 @@ import { DefaultSend, type SendStrategy } from './send.ts'
 import { ModuleBase, type Make } from './module-base.ts'
 import { toUpgradeScript, type Upgrade } from './upgrades.ts'
 
-export type Runtime = DomainRegistry | ModuleApi | ModuleStatus | Scope.Scope | Socket.WebSocketConstructor
+export type Runtime = DomainServices | DomainRegistry | Socket.WebSocketConstructor
 type Definition<S extends Form, R> = {
 	readonly config: ConfigSource<S>
 	readonly make: Make<R | ConfigDependency<S>>

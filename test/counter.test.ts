@@ -2,15 +2,15 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Deferred, Duration, Effect, Fiber, Layer, Option, Schema, Stream, SubscriptionRef } from 'effect'
 import { TestClock } from 'effect/testing'
-import { Device } from '../src/device.ts'
 import { companionLogger } from '../src/module-api/logger.ts'
 import { BaseConfig, ConfigValues } from '../src/config.ts'
 import { counter } from '../src/domains/counter.ts'
 import { Json } from '../src/module-api/json.ts'
+import { ModuleContext } from '../src/module-api/module-context.ts'
 import { makeSettings, makeSettingsState } from '../src/module-api/settings.ts'
 import { Domain, Send, type ActionDefinitions } from '../src/module-api/index.ts'
 import { DefaultSend } from '../src/module-api/send.ts'
-import { testApi, testDevice, testSettings, withDomains } from './api.ts'
+import { testApi, testModule, testSettings, withDomains } from './api.ts'
 
 const press = (amount: number) => ({
 	id: 'event',
@@ -24,7 +24,7 @@ const mountCounter = Effect.gen(function* () {
 	const { settings, accept } = yield* makeSettings(BaseConfig, yield* makeSettingsState<BaseConfig>())
 	yield* accept({})
 	const domain = yield* counter.pipe(
-		Effect.provideService(Device, testDevice()),
+		Effect.provideService(ModuleContext, testModule()),
 		Effect.provideService(ConfigValues, settings),
 	)
 	yield* Domain.mount([Effect.succeed(domain)])
@@ -58,7 +58,7 @@ await test('a domain can be tested on its own, without Companion', async () => {
 	await Effect.runPromise(
 		program.pipe(
 			Effect.scoped,
-			Effect.provideService(Device, testDevice()),
+			Effect.provideService(ModuleContext, testModule()),
 			Effect.provideService(ConfigValues, testSettings(config)),
 		),
 	)

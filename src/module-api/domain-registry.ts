@@ -4,6 +4,7 @@ import type {
 	CompanionPresetSection,
 } from '@companion-module/base'
 import { Cause, Context, Effect, Equal, Exit, Option, Predicate, Scope, Semaphore, Stream } from 'effect'
+import type { ModuleContext } from './module-context.ts'
 import type { ModuleStatus } from './module-status.ts'
 import { ModuleApi, type ActionDefinitions, type FeedbackDefinitions } from './module-api.ts'
 
@@ -22,7 +23,11 @@ export const CallbackScope = Context.Reference<Option.Option<Scope.Scope>>('comp
 	defaultValue: () => Option.none(),
 })
 
-export type Reaction = Effect.Effect<void, { readonly message: string }, ModuleApi | ModuleStatus | Scope.Scope>
+export type Reaction = Effect.Effect<
+	void,
+	{ readonly message: string },
+	ModuleApi | ModuleStatus | ModuleContext | Scope.Scope
+>
 
 export interface Installed {
 	readonly name: string
@@ -33,11 +38,19 @@ export interface Installed {
 	readonly presets: (label: string) => Effect.Effect<CompanionPresetDefinitions>
 	readonly reactions?: readonly Reaction[]
 }
-type BuildSnapshot<R> = Effect.Effect<readonly Installed[], never, ModuleApi | ModuleStatus | Scope.Scope | R>
+type BuildSnapshot<R> = Effect.Effect<
+	readonly Installed[],
+	never,
+	ModuleApi | ModuleStatus | ModuleContext | Scope.Scope | R
+>
 export interface Dynamic<R> {
 	readonly changes: Stream.Stream<BuildSnapshot<R>, never, R>
 }
-export type Domain<R = never> = Effect.Effect<Installed | Dynamic<R>, never, ModuleApi | ModuleStatus | Scope.Scope | R>
+export type Domain<R = never> = Effect.Effect<
+	Installed | Dynamic<R>,
+	never,
+	ModuleApi | ModuleStatus | ModuleContext | Scope.Scope | R
+>
 
 // Compile a complete snapshot before replacing any of Companion's definition maps.
 const compile = Effect.fn('Domain.compile')(function* (installed: readonly Installed[], label: string) {
@@ -89,7 +102,7 @@ export class DomainRegistry extends Context.Service<
 	{
 		readonly mount: <R = never>(
 			group: readonly Domain<R>[],
-		) => Effect.Effect<void, never, ModuleApi | ModuleStatus | Scope.Scope | R>
+		) => Effect.Effect<void, never, ModuleApi | ModuleStatus | ModuleContext | Scope.Scope | R>
 		readonly refreshLabel: Effect.Effect<void>
 	}
 >()('companion/DomainRegistry') {

@@ -13,7 +13,7 @@ The [README](README.md) explains the API. These are the rules for changing the c
 ### Domains
 
 - Keep a domain's actions, feedbacks, variables, presets and reactions in one file under `src/domains`.
-- Define it with `Domain.define(uses, build)`. List services and state in the first argument, and return everything else from a plain function in the second.
+- Describe it with `domain({ … })`. If it needs services or state, make it an Effect that asks for them and returns that.
 - Write each control once with `action`, `feedback` or `value`, with its options and behavior together.
 - Create variables with `variables(schema)`, return them, and let them hold the state they show. Change them with `update`, and refresh the affected feedbacks after a successful change. Choose a `Send` strategy for values that change often.
 - Use `Domain.dynamic` for discovered controls. Keep state, long-lived subscriptions and frequent value updates outside its builder.
@@ -21,15 +21,15 @@ The [README](README.md) explains the API. These are the rules for changing the c
 ### Settings
 
 - Generate the config schema in one synchronous `BaseConfig` Effect using `Field`. Derive the decoded type from the Effect. Read prior values through `Module.currentConfig`.
-- Create the live service with `Module.configValues(BaseConfig)`, and read only the fields that matter with `ConfigValues.select(...)`.
+- Create the live service with `Module.configValues(BaseConfig)`. Effects that need settings ask for it themselves: `ConfigValues.read(...)` for a value now, `ConfigValues.select(...)` to follow one.
 - Save stable discovery data with `settings.update` and `Field.stored`. Keep secrets in `Field.secret`, and high-frequency values in memory.
 
-### Devices and connections
+### Sessions
 
-- Declare a device's incoming and outgoing schemas with `Rpc.Service` in `src/device.ts`, and keep behavior out of it. Provide it with `Device.provide`. Let each domain handle the messages it owns.
-- Select everything a connection depends on in `connectTo`, including credentials. Log in with `handshake`.
-- Mount controls directly in `make`, so they stay editable while the device is offline. Use `whileConnected` only for work and values that belong to one connection. It must return before messages are delivered, so start long-running work with `Effect.forkScoped`.
-- Read `CurrentConnection` when a session saves data that belongs to one address.
+- Describe the remote once with `Rpc.Session`: how to connect, how to log in, and the incoming and outgoing schemas. Keep other behavior in domains, and let each domain handle the messages it owns.
+- Read settings inside `connect`, `login` and `dependsOn` with `ConfigValues.read(...)`. List what the login depends on in `dependsOn`.
+- Mount domains with `Domain.mount` by default, so they stay editable while the remote is offline. Use `RemoteSession.send` and the others in them.
+- Give a domain to `Session.supervise` only when it means nothing without a connection. It asks for the session with `yield* RemoteSession`.
 
 ### Effect
 
@@ -44,7 +44,6 @@ The [README](README.md) explains the API. These are the rules for changing the c
 
 - Keep the Companion SDK, callbacks, runtime execution and JSON conversion inside `src/module-api`. It must not import from the rest of `src`, so it can become a package.
 - Export only what a module author needs. Tests can import internals from their own file.
-- Acquire a supervisor for each independently managed connection.
 
 ## Tests
 

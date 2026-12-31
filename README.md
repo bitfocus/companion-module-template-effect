@@ -9,21 +9,21 @@
 Build a [Bitfocus Companion](https://bitfocus.io/companion) module with TypeScript and [Effect 4](https://effect.website). You describe what a button can do, and the template handles the connection, reconnects, validation and cleanup.
 
 ```ts
-export const discovery = Domain.define({ device: Device }, ({ device }) => ({
+export const discovery = domain({
 	name: 'Source discovery',
 	actions: {
 		requestSources: action({
 			name: 'Request sources',
-			run: () => device.send({ command: 'requestSources' }),
+			run: () => RemoteSession.send({ command: 'requestSources' }),
 		}),
 	},
 	presets: {
 		requestSources: { name: 'Request sources', text: 'Request\nsources', press: { id: 'requestSources' } },
 	},
-}))
+})
 ```
 
-[Run the example](#run-the-example) · [Find your way around](#find-your-way-around) · [Domains](#domains) · [Variables](#variables) · [Settings](#settings) · [Devices](#devices) · [Statuses and logs](#statuses-and-logs) · [Tests](#tests) · [Publish](#check-and-publish)
+[Run the example](#run-the-example) · [Find your way around](#find-your-way-around) · [Domains](#domains) · [Variables](#variables) · [Settings](#settings) · [Sessions](#sessions) · [Statuses and logs](#statuses-and-logs) · [Tests](#tests) · [Publish](#check-and-publish)
 
 ## Run the example
 
@@ -38,46 +38,44 @@ Set **Manual source count** to 4 to try the source selector offline. The [module
 
 ## Find your way around
 
-| File                               | What it holds                                                          |
-| ---------------------------------- | ---------------------------------------------------------------------- |
-| [src/main.ts](src/main.ts)         | What the module consists of                                            |
-| [src/config.ts](src/config.ts)     | The settings form                                                      |
-| [src/device.ts](src/device.ts)     | The messages the device sends and understands                          |
-| [src/domains](src/domains)         | Actions, feedbacks, variables and presets, one file per topic          |
-| [src/upgrades.ts](src/upgrades.ts) | Migrations for buttons people have already saved                       |
-| [src/module-api](src/module-api)   | The adapter around the Companion SDK. You should not need to change it |
+| File                                           | What it holds                                                          |
+| ---------------------------------------------- | ---------------------------------------------------------------------- |
+| [src/main.ts](src/main.ts)                     | What the module consists of                                            |
+| [src/config.ts](src/config.ts)                 | The settings form                                                      |
+| [src/remote-session.ts](src/remote-session.ts) | Where the remote is, and the messages it sends and understands         |
+| [src/domains](src/domains)                     | Actions, feedbacks, variables and presets, one file per topic          |
+| [src/upgrades.ts](src/upgrades.ts)             | Migrations for buttons people have already saved                       |
+| [src/module-api](src/module-api)               | The adapter around the Companion SDK. You should not need to change it |
 
 `main.ts` describes the whole module:
 
 ```ts
 export const make = Effect.all(
 	[
-		// Always available, so buttons can be edited while the device is offline.
+		// Always available, so buttons can be edited while the remote is offline.
 		Domain.mount([counter, sources, discovery]),
-		Connection.webSocket({
-			client: Device,
-			connectTo: ConfigValues.select(({ url }) => url),
-			// Belongs to one connection. Starts again on each reconnect.
-			whileConnected: Effect.andThen(saveInventory, Domain.mount([activity])),
-		}),
+		// Starts with each session, and stops when it ends.
+		Session.supervise({ rpc: RemoteSession, domains: [saveInventory, activity] }),
 	],
 	{ discard: true },
-).pipe(Device.provide)
+)
 
 export default Module.define({ config: ConfigValues, upgrades, make })
 ```
 
 ## Domains
 
-A domain is an Effect that returns its controls. The first argument lists the services and state it uses. The second is a function that receives them by name.
+A domain describes the controls of one topic with `domain({ … })`. If it needs services or state, it is an Effect that asks for them first:
 
 ```ts
 const State = Schema.Struct({ level: Schema.Int.annotate({ title: 'Light level' }) })
 const Level = Schema.Struct({ level: Field.integer({ label: 'Level', min: 0, max: 100, default: 100 }) })
 
-export const lamp = Domain.define({ state: variables(State) }, ({ state, refresh }) => {
-	const set = (level: number) => Effect.andThen(state.update({ level }), refresh('lit'))
-	return {
+export const lamp = Effect.gen(function* () {
+	const state = yield* variables(State)
+	const set = (level: number) => Effect.andThen(state.update({ level }), state.refresh('lit'))
+
+	return domain({
 		name: 'Lamp',
 		variables: state,
 		actions: {
@@ -99,19 +97,19 @@ export const lamp = Domain.define({ state: variables(State) }, ({ state, refresh
 			off: { name: 'Turn off', text: `Off\n${state.text('level')}`, press: { id: 'off' }, when: { id: 'lit' } },
 		},
 		reactions: [set(0)],
-	}
+	})
 })
 ```
 
-| Part             | Purpose                                                                                                |
-| ---------------- | ------------------------------------------------------------------------------------------------------ |
-| `action`         | `run` does something when a button is pressed                                                          |
-| `feedback`       | Changes the look of a button while `when` is true                                                      |
-| `value`          | `read` returns a value for the button to work with. It must match the `result` schema                  |
-| `options`        | The form fields of a control. Its input is validated and typed from the schema                         |
-| `presets`        | Ready-made buttons. `press` names an action, and `when` a `feedback`                                   |
-| `reactions`      | Effects that start with the domain, to set initial values or follow a stream. They stop when it closes |
-| `refresh('lit')` | Asks Companion to check those feedbacks again, after the variables have been sent                      |
+| Part                   | Purpose                                                                                                |
+| ---------------------- | ------------------------------------------------------------------------------------------------------ |
+| `action`               | `run` does something when a button is pressed                                                          |
+| `feedback`             | Changes the look of a button while `when` is true                                                      |
+| `value`                | `read` returns a value for the button to work with. It must match the `result` schema                  |
+| `options`              | The form fields of a control. Its input is validated and typed from the schema                         |
+| `presets`              | Ready-made buttons. `press` names an action, and `when` a `feedback`                                   |
+| `reactions`            | Effects that start with the domain, to set initial values or follow a stream. They stop when it closes |
+| `state.refresh('lit')` | Asks Companion to check those feedbacks again, after the variables have been sent                      |
 
 [The counter](src/domains/counter.ts) uses all of them.
 
@@ -155,78 +153,114 @@ It can skip elements without losing a value, but it must let one through after t
 
 ## Settings
 
-[BaseConfig](src/config.ts) builds the settings form from a schema. Each `Field` defines an editor and its type together. `ConfigValues` gives the rest of the module the live settings:
+[BaseConfig](src/config.ts) builds the settings form from a schema. Each `Field` defines an editor and its type together. Anything that needs the settings asks for `ConfigValues`:
 
 ```ts
-Domain.define({ target: ConfigValues.select(({ target }) => target) }, ({ target }) => ({ … }))
+const program = Effect.gen(function* () {
+	const now = yield* ConfigValues.read(({ target }) => target)
+	const target = yield* ConfigValues.select(({ target }) => target) // follow it with target.changes
+})
 ```
 
-- Select only what you need. `target.changes` then skips edits to other settings.
-- `target.get` is `Option.none()` while the settings are invalid. The status tells the user which fields to check.
+- `read` fails while the settings are invalid. The status tells the user which fields to check.
+- `changes` starts with the current value, and skips edits to other settings.
 - Use `Field.secret` for credentials.
-- To save something the device reported, use `Field.stored` and `settings.update` of the `ConfigValues` service. Read it with `Module.currentConfig` when the form depends on it, for example to fill a dropdown.
+- To save something the remote reported, use `Field.stored`, and `settings.update` of `yield* ConfigValues`. Read it with `Module.currentConfig` when the form depends on it, for example to fill a dropdown.
 
-## Devices
+## Sessions
 
-Describe the messages in [src/device.ts](src/device.ts), and add `Device.provide` to `make`. Every domain can then use it:
+A session is one connection to the remote. [src/remote-session.ts](src/remote-session.ts) describes it in one place: where to connect, and the messages in both directions.
 
 ```ts
-device.receive(Increment) // a Stream of one kind of message
-device.send({ command: 'requestSources' }) // fails with ConnectionError while offline
-device.request({ command: 'status', id }, { reply: Status, matching: (reply) => reply.id === id })
+// Where the remote is, what it can say, and what we can ask of it.
+export class RemoteSession extends Rpc.Session<RemoteSession>()('example/RemoteSession', {
+	connect: ConfigValues.read(({ url }) => Option.map(url, Transport.webSocket)),
+	incoming: Schema.Union([Discovery, Increment]),
+	outgoing: Schema.Struct({ command: Schema.Literal('requestSources') }),
+}) {}
 ```
 
-- Subscriptions survive reconnects. Commands are sent in order and never replayed on a new connection.
-- A request fails after 5 seconds without a reply, or after its `timeout`. Without `matching`, requests run one at a time and take the first reply of that kind. Prefer an ID if the device supports it.
-- Handle messages quickly, because a slow subscriber slows the device down for everybody. One that is stuck for a second loses its oldest messages.
+`Session.supervise` keeps it connected. It gives each new session to its domains, and closes them when the session ends.
+
+```ts
+Session.supervise({ rpc: RemoteSession, domains: [saveInventory, activity] })
+```
+
+### Use the session
+
+There are two ways, depending on how long something should live:
+
+```ts
+// The whole domain belongs to a session. It starts and stops with it.
+export const levels = Effect.gen(function* () {
+	const session = yield* RemoteSession
+	return domain({ name: 'Levels', reactions: [Stream.runForEach(session.receive(Increment), show)] })
+})
+
+// The domain is always there. Only this action needs a session, and reports it when there is none.
+run: () => RemoteSession.send({ command: 'requestSources' })
+```
+
+- **Prefer domains that are always there.** People can then edit their buttons while the remote is offline. Mount them with `Domain.mount`.
+- Give a domain to the supervisor when it means nothing without a connection. Mounting it anywhere else is a type error.
+- `session.address` tells where it is connected, and `session.login` what the login returned.
+- `RemoteSession.receive` follows messages across reconnects. `session.receive` ends with the session.
+- Commands are sent in order and never replayed on a new connection. They fail with `ConnectionError` while offline.
+
+`request` waits for a reply:
+
+```ts
+RemoteSession.request({ command: 'status', id }, { reply: Status, matching: (reply) => reply.id === id })
+```
+
+It fails after 5 seconds without one, or after its `timeout`. Without `matching`, requests run one at a time and take the first reply of that kind. Prefer an ID if the remote supports it.
+
+Handle messages quickly, because a slow subscriber slows the remote down for everybody. One that is stuck for a second loses its oldest messages.
 
 ### Connect
 
-`connectTo` selects everything the connection depends on, including credentials. A change to any of it reconnects, and `Option.none()` means offline.
+`connect` returns a transport, or `Option.none()` to stay offline. The session reconnects when it leads somewhere else.
 
-| Protocol       | Use                                                                                         |
-| -------------- | ------------------------------------------------------------------------------------------- |
-| WebSocket      | `Connection.webSocket` with a URL, or `{ url, headers, protocols, allowSelfSigned }`        |
-| TCP            | `Connection.tcp` with `{ host, port, delimiter }`. Messages end with a line feed by default |
-| Text, not JSON | `format: 'text'` in `Rpc.Service`. Each schema then decodes from and encodes to a string    |
-| UDP or Telnet  | `Network.udp` and `Network.telnet` give you a socket to manage in your own service          |
-| Anything else  | Implement `Transport` and pass `device.session(transport)` to `Connection.mount`            |
+| Protocol       | Use                                                                                        |
+| -------------- | ------------------------------------------------------------------------------------------ |
+| WebSocket      | `Transport.webSocket` with a URL, or `{ url, headers, protocols, allowSelfSigned }`        |
+| TCP            | `Transport.tcp` with `{ host, port, delimiter }`. Messages end with a line feed by default |
+| Text, not JSON | `format: 'text'`. Each schema then decodes from and encodes to a string                    |
+| UDP or Telnet  | `Network.udp` and `Network.telnet` give you a socket to manage in your own service         |
+| Anything else  | Return any object with the shape of `Transport`                                            |
 
 `allowSelfSigned` accepts any certificate, so offer it as a setting.
 
 ### Log in
 
-The device stays offline to every domain until `handshake` succeeds:
+Add `login`. No domain can use the session before it succeeds, and its result becomes `session.login`.
 
 ```ts
-Connection.webSocket({
-	client: Device,
-	connectTo: ConfigValues.select(({ url, password }) => Option.map(url, (url) => ({ url, password }))),
-	handshake: (session, { password }) =>
-		session.request({ password: Redacted.value(password) }, { reply: LoginResult }).pipe(
-			Effect.filterOrFail(
-				({ ok }) => ok,
-				() => new ConnectionError({ kind: 'authentication', message: 'Wrong password' }),
-			),
-		),
-})
+class Mixer extends Rpc.Session<Mixer>()('example/Mixer', {
+	connect: ConfigValues.read(({ url }) => Option.map(url, Transport.webSocket)),
+	incoming: LoginResult,
+	outgoing: Login,
+	dependsOn: ConfigValues.read(({ password }) => password),
+	login: Effect.fn('Mixer.login')(function* (session) {
+		const password = yield* ConfigValues.read((config) => Redacted.value(config.password))
+		const { ok, firmware } = yield* session.request({ password }, { reply: LoginResult })
+		if (!ok) {
+			return yield* new ConnectionError({ kind: 'authentication', message: 'Wrong password' })
+		}
+		return { firmware }
+	}),
+}) {}
 ```
 
-- `session.next(schema)` waits for something the device sends first.
-- The login may take 10 seconds. Raise `handshakeTimeout` when somebody has to confirm on the device.
-- If the login saves a new token, read the token with `settings.get` instead of selecting it. Selecting it would reconnect after every login.
-
-### Work that belongs to a connection
-
-Mount controls directly in `make` by default. They stay registered while the device is offline, so people can still edit their buttons.
-
-Use `whileConnected` for work and values that mean nothing without a connection. It runs again on each reconnect, and everything it started stops on disconnect. Messages wait until it returns, so start long-running work with `Effect.forkScoped`. `CurrentConnection` tells it which address it belongs to, and is a type error anywhere else.
+- `dependsOn` reconnects when something else changes, such as the password. Leave out a token that the login itself saves, or it would reconnect after every login.
+- `session.next(schema)` waits for something the remote sends first.
+- The login may take 10 seconds. Raise `loginTimeout` when somebody has to confirm on the device.
 
 ### When a connection fails
 
 - Lost connections are retried with increasing delays.
 - A failed login waits until the settings are saved again. So does an address that cannot be valid. HTTP status 401 and 403 and close codes 1008, 4401 and 4403 count as a failed login. HTTP status 400, 404 and 426 and close codes 1002 and 1003 count as wrong settings.
-- WebSockets are pinged every 15 seconds, so a device that vanished is noticed. For TCP, add a command that the device answers: `heartbeat: { every: Duration.seconds(10), command: 'PING' }` in `Rpc.Service`.
+- WebSockets are pinged every 15 seconds, so a remote that vanished is noticed. For TCP, add a command that it answers: `heartbeat: { every: Duration.seconds(10), command: 'PING' }`.
 - Messages that do not match the schema are skipped and logged with the reason.
 
 ## Statuses and logs
@@ -234,13 +268,16 @@ Use `whileConnected` for work and values that mean nothing without a connection.
 Companion shows the most severe status that is set. The connection and the settings report theirs by themselves. Add your own like this:
 
 ```ts
-export const signal = Domain.define({ lowSignal: ModuleStatus.create(Status.UnknownWarning) }, ({ lowSignal }) => ({
-	name: 'Signal',
-	actions: {
-		warn: action({ name: 'Report low signal', run: () => lowSignal.set('Input 3 has no signal') }),
-		dismiss: action({ name: 'Dismiss warning', run: () => lowSignal.clear }),
-	},
-}))
+export const signal = Effect.gen(function* () {
+	const lowSignal = yield* ModuleStatus.create(Status.UnknownWarning)
+	return domain({
+		name: 'Signal',
+		actions: {
+			warn: action({ name: 'Report low signal', run: () => lowSignal.set('Input 3 has no signal') }),
+			dismiss: action({ name: 'Dismiss warning', run: () => lowSignal.clear }),
+		},
+	})
+})
 ```
 
 It clears itself when its domain closes. Use `ModuleStatus.track` for something that moves between statuses.
@@ -261,7 +298,7 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(program.pipe(Effect.scoped))
 ```
 
-Provide substitutes for the services a domain uses. [test/api.ts](test/api.ts) has `testDevice` and `testSettings`, and [the counter test](test/counter.test.ts) shows them in use. [test/harness.ts](test/harness.ts) runs a whole module against a real WebSocket or TCP server.
+Provide substitutes for the services a domain uses. [test/api.ts](test/api.ts) has `testSession`, `testSettings` and `testModule`, and [the counter test](test/counter.test.ts) shows them in use. [test/harness.ts](test/harness.ts) runs a whole module against a real WebSocket or TCP server.
 
 ## Check and publish
 

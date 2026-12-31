@@ -4,25 +4,26 @@ import { test } from 'node:test'
 import { Deferred, Duration, Effect, Fiber, Layer, Option, Schema, Stream, SubscriptionRef } from 'effect'
 import { TestClock } from 'effect/testing'
 import { Socket } from 'effect/socket'
-import { BaseConfig, ConfigValues } from '../src/config.ts'
-import { Device } from '../src/device.ts'
+import { BaseConfig, ConfigValues, Discovery } from '../src/config.ts'
+import { RemoteSession } from '../src/remote-session.ts'
 import { saveInventory } from '../src/domains/sources.ts'
 import { makeSettings, makeSettingsState } from '../src/module-api/settings.ts'
 import definition from '../src/main.ts'
 import { ModuleBase } from '../src/module-api/module-base.ts'
 import {
 	Domain,
-	Connection,
 	ConnectionError,
 	ModuleStatus,
+	Rpc,
+	Session,
 	Status,
-	CurrentConnection,
-	type Session,
+	Transport,
 	action,
+	domain,
 } from '../src/module-api/index.ts'
-import { makeSupervisor, supervise, webSocketTransport } from '../src/module-api/connection.ts'
-import { makeClient } from '../src/module-api/rpc.ts'
-import { testApi, withDomains } from './api.ts'
+import { ModuleContext } from '../src/module-api/module-context.ts'
+import { makeSupervisor, superviseAttempt, type Attempt } from '../src/module-api/session.ts'
+import { testApi, testModule, testSession, withDomains } from './api.ts'
 
 // Messages cross a few fibers on their way to a domain.
 // Variables are sent at most every 50 ms.
@@ -44,8 +45,8 @@ function runtime(statuses: Status[]) {
 await test('a transient close releases resources before backing off, then a permanent error ends retries', async () => {
 	const statuses: Status[] = []
 	const events: string[] = []
-	const session: Session = {
-		key: 'test',
+	const session: Attempt<undefined> = {
+		identity: 'test',
 		open: Effect.gen(function* () {
 			events.push('open')
 			yield* Effect.addFinalizer(() =>
@@ -56,11 +57,13 @@ await test('a transient close releases resources before backing off, then a perm
 			if (events.length === 3) {
 				return yield* new ConnectionError({ kind: 'authentication', message: 'Access denied' })
 			}
-			return { listen: Effect.void }
+			return { session: undefined, listen: Effect.void }
 		}),
 	}
 	const program = Effect.gen(function* () {
-		const fiber = yield* Effect.forkChild(supervise(session, yield* ModuleStatus.track), { startImmediately: true })
+		const fiber = yield* Effect.forkChild(superviseAttempt(session, yield* ModuleStatus.track), {
+			startImmediately: true,
+		})
 		yield* TestClock.adjust(Duration.millis(380))
 		assert.deepEqual(events, ['open', 'close'])
 		yield* TestClock.adjust(Duration.seconds(1))
@@ -81,8 +84,8 @@ await test('a transient close releases resources before backing off, then a perm
 await test('a stalled open times out, switching cancels retry, and scope closure interrupts listening', async () => {
 	const statuses: Status[] = []
 	const events: string[] = []
-	const stalled: Session = {
-		key: 'one',
+	const stalled: Attempt<undefined> = {
+		identity: 'one',
 		open: Effect.never.pipe(
 			Effect.onInterrupt(() =>
 				Effect.sync(() => {
@@ -91,12 +94,12 @@ await test('a stalled open times out, switching cancels retry, and scope closure
 			),
 		),
 	}
-	const healthy: Session = {
-		key: 'two',
+	const healthy: Attempt<undefined> = {
+		identity: 'two',
 		open: Effect.acquireRelease(
 			Effect.sync(() => {
 				events.push('connected')
-				return { listen: Effect.never }
+				return { session: undefined, listen: Effect.never }
 			}),
 			() =>
 				Effect.sync(() => {
@@ -118,6 +121,12 @@ await test('a stalled open times out, switching cancels retry, and scope closure
 	})
 	await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(runtime(statuses))))
 	assert.deepEqual(events, ['aborted', 'connected', 'closed'])
+})
+
+// Opens at once and never says anything.
+const silentTransport = (key: string) => ({
+	key,
+	open: Effect.succeed({ listen: () => Effect.never, write: () => Effect.void }),
 })
 
 class FakeSocket extends EventTarget {
@@ -143,33 +152,45 @@ await test('commands use the current session of their own client and are never r
 		return client
 	})
 	const tick = TestClock.adjust(Duration.millis(1))
-	const client = makeClient({
+	let url = 'ws://one'
+	class Numbers extends Rpc.Session<Numbers>()('test/Numbers', {
+		connect: Effect.sync(() => Transport.webSocket(url)),
 		incoming: Schema.String,
 		outgoing: Schema.Struct({ value: Schema.Int }),
-	})
+	}) {}
+	// The same class in two modules, which must not notice each other.
+	const inModule = () => {
+		const module = testModule()
+		return {
+			send: (value: number) => Numbers.send({ value }).pipe(Effect.provideService(ModuleContext, module)),
+			attempt: Numbers.attempt.pipe(Effect.provideService(ModuleContext, module)),
+		}
+	}
 	const program = Effect.gen(function* () {
-		const one = yield* client
-		const two = yield* client
+		const one = inModule()
+		const two = inModule()
 		const first = yield* makeSupervisor()
 		const second = yield* makeSupervisor()
-		const send = one.send({ value: 1 })
+		const send = one.send(1)
 		assert.ok(Schema.is(ConnectionError)(yield* Effect.flip(send)))
-		yield* first.replace(Option.some(one.session(webSocketTransport('ws://one'))))
-		yield* second.replace(Option.some(two.session(webSocketTransport('ws://two'))))
+		yield* first.replace(yield* one.attempt)
+		url = 'ws://two'
+		yield* second.replace(yield* two.attempt)
 		yield* tick
 		assert.ok(Schema.is(ConnectionError)(yield* Effect.flip(send)))
 		for (const client of sockets) {
 			client.dispatchEvent(new Event('open'))
 		}
 		yield* tick
-		assert.ok(Schema.isSchemaError(yield* Effect.flip(one.send({ value: 1.5 }))))
+		assert.ok(Schema.isSchemaError(yield* Effect.flip(one.send(1.5))))
 		yield* send
 		yield* second.stop
-		assert.ok(Schema.is(ConnectionError)(yield* Effect.flip(two.send({ value: 2 }))))
-		yield* one.send({ value: 3 })
+		assert.ok(Schema.is(ConnectionError)(yield* Effect.flip(two.send(2))))
+		yield* one.send(3)
 		assert.deepEqual(sockets[0].sent, ['{"value":1}', '{"value":3}'])
 		assert.deepEqual(sockets[1].sent, [])
-		yield* first.replace(Option.some(one.session(webSocketTransport('ws://replacement'))))
+		url = 'ws://replacement'
+		yield* first.replace(yield* one.attempt)
 		yield* tick
 		sockets[2].dispatchEvent(new Event('open'))
 		yield* tick
@@ -192,19 +213,20 @@ await test('closing a session fails blocked and queued writes without sending th
 	const transport = Layer.succeed(Socket.WebSocketConstructor, () => socket)
 	const tick = TestClock.adjust(Duration.millis(1))
 	const program = Effect.gen(function* () {
-		const client = yield* makeClient({
+		class Texts extends Rpc.Session<Texts>()('test/Texts', {
+			connect: Effect.succeed(Transport.webSocket('ws://one')),
 			incoming: Schema.String,
 			outgoing: Schema.String,
-		})
+		}) {}
 		const supervisor = yield* makeSupervisor()
-		yield* supervisor.replace(Option.some(client.session(webSocketTransport('ws://one'))))
+		yield* supervisor.replace(yield* Texts.attempt)
 		yield* tick
 		socket.readyState = 1
 		socket.dispatchEvent(new Event('open'))
 		yield* tick
-		const first = yield* Effect.forkChild(Effect.flip(client.send('first')))
+		const first = yield* Effect.forkChild(Effect.flip(Texts.send('first')))
 		yield* tick
-		const queued = yield* Effect.forkChild(Effect.flip(client.send('next')))
+		const queued = yield* Effect.forkChild(Effect.flip(Texts.send('next')))
 		yield* tick
 		assert.deepEqual(socket.sent, ['"first"'])
 		yield* supervisor.stop
@@ -213,7 +235,11 @@ await test('closing a session fails blocked and queued writes without sending th
 		assert.deepEqual(socket.sent, ['"first"'])
 	})
 	await Effect.runPromise(
-		program.pipe(Effect.scoped, Effect.provide(Layer.mergeAll(testApi(), TestClock.layer(), transport))),
+		program.pipe(
+			Effect.scoped,
+			Effect.provideService(ModuleContext, testModule()),
+			Effect.provide(Layer.mergeAll(testApi(), TestClock.layer(), transport)),
+		),
 	)
 })
 
@@ -222,21 +248,13 @@ await test('an inventory is saved only for the connection that sent it', async (
 	const save = Effect.fn('Test.save')(function* (from: string) {
 		const { settings, accept } = yield* makeSettings(BaseConfig, yield* makeSettingsState<BaseConfig>())
 		yield* accept({ url: 'ws://new' })
-		const inventory = '{"sources":[{"id":1,"label":"Camera"}]}'
-		const device = yield* Device.make
-		const session = device.session({
-			key: from,
-			open: Effect.succeed({ listen: (receive) => receive(inventory), write: () => Effect.void }),
-		})
-		yield* saveInventory.pipe(
-			Effect.provideService(Device, device),
+		const inventory = yield* Schema.decodeEffect(Discovery)({ sources: [{ id: 1, label: 'Camera' }] })
+		const { reactions } = yield* saveInventory.pipe(
+			Effect.provideService(RemoteSession, testSession([inventory], { address: from })),
 			Effect.provideService(ConfigValues, settings),
-			Effect.provideService(CurrentConnection, { key: from }),
 		)
-		const { listen } = yield* session.open
-		assert.equal((yield* Effect.flip(listen)).message, 'Connection closed')
-		yield* settle
-	}, Effect.scoped)
+		yield* Effect.all(reactions)
+	})
 	const api = testApi(
 		{
 			setActionDefinitions: () => Effect.void,
@@ -368,24 +386,24 @@ await test('mounted connections reuse live sessions and retry terminal failures 
 	const closed: string[] = []
 	const live = ModuleBase.layer(
 		ConfigValues,
-		ConfigValues.use((settings) =>
-			Connection.mount(
-				settings.select(({ url }) => url),
-				{
-					session: Option.map((key) => ({
-						key,
+		Session.supervise({
+			rpc: {
+				tag: RemoteSession.tag,
+				attempt: ConfigValues.read(({ url }) =>
+					Option.map(url, (address) => ({
+						identity: address,
 						open: Effect.gen(function* () {
-							attempts.push(key)
+							attempts.push(address)
 							if (attempts.length === 1) {
 								return yield* new ConnectionError({ kind: 'authentication', message: 'Denied' })
 							}
-							yield* Effect.addFinalizer(() => Effect.sync(() => closed.push(key)))
-							return { listen: Effect.never }
+							yield* Effect.addFinalizer(() => Effect.sync(() => closed.push(address)))
+							return { session: testSession(), listen: Effect.never }
 						}),
 					})),
-				},
-			),
-		),
+				),
+			},
+		}),
 	).pipe(Layer.provideMerge(runtime([])))
 	const program = Effect.gen(function* () {
 		const { configure } = yield* ModuleBase
@@ -412,27 +430,22 @@ await test('mounted connections reuse live sessions and retry terminal failures 
 	assert.deepEqual(closed, ['ws://one', 'ws://two', 'ws://one'])
 })
 
-await test('a connection restarts when any selected setting changes, even at the same address', async () => {
-	const opened: number[] = []
-	const live = ModuleBase.layer(
-		ConfigValues,
-		ConfigValues.use((settings) =>
-			Connection.mount(
-				// The target stands in for a credential that is not part of the address.
-				settings.select(({ url, target }) => ({ url, target })),
-				{
-					session: ({ url, target }) =>
-						Option.map(url, (key) => ({
-							key,
-							open: Effect.sync(() => {
-								opened.push(target)
-								return { listen: Effect.never }
-							}),
-						})),
-				},
-			),
-		),
-	).pipe(Layer.provideMerge(runtime([])))
+await test('a session restarts when something it depends on changes, even at the same address', async () => {
+	const passwords: number[] = []
+	class Guarded extends Rpc.Session<Guarded>()('test/Guarded', {
+		connect: ConfigValues.read(({ url }) => Option.map(url, silentTransport)),
+		// The target stands in for a password.
+		login: () =>
+			ConfigValues.read(({ target }) => {
+				passwords.push(target)
+			}),
+		dependsOn: ConfigValues.read(({ target }) => target),
+		incoming: Schema.String,
+		outgoing: Schema.String,
+	}) {}
+	const live = ModuleBase.layer(ConfigValues, Session.supervise({ rpc: Guarded })).pipe(
+		Layer.provideMerge(runtime([])),
+	)
 	const program = Effect.gen(function* () {
 		const { configure } = yield* ModuleBase
 		const url = 'ws://one'
@@ -445,7 +458,7 @@ await test('a connection restarts when any selected setting changes, even at the
 			yield* configure(config)
 			yield* TestClock.adjust(Duration.millis(1))
 		}
-		assert.deepEqual(opened, [1, 2])
+		assert.deepEqual(passwords, [1, 2])
 	})
 	await Effect.runPromise(program.pipe(Effect.provide(live)))
 })
@@ -627,7 +640,7 @@ await test('a discovery-only module can wait for its first inventory and retire 
 	const published: string[][] = []
 	const device = Domain.dynamic(SubscriptionRef.changes(inventory), (names) =>
 		names.map((name) =>
-			Domain.define({}, () => ({
+			domain({
 				name,
 				actions: { [name]: action({ name, run: () => Effect.void }) },
 				reactions: [
@@ -644,7 +657,7 @@ await test('a discovery-only module can wait for its first inventory and retire 
 						),
 					),
 				],
-			})),
+			}),
 		),
 	)
 	const api = testApi({
@@ -801,9 +814,12 @@ await test('supervisors report independently and recover to the outstanding disc
 		const inventory = yield* ModuleStatus.create(Status.UnknownWarning)
 		const primary = yield* makeSupervisor()
 		const backup = yield* makeSupervisor()
-		const healthy = Option.some({ key: 'live', open: Effect.succeed({ listen: Effect.never }) })
+		const healthy = Option.some({
+			identity: 'live',
+			open: Effect.succeed({ session: undefined, listen: Effect.never }),
+		})
 		const failed = Option.some({
-			key: 'denied',
+			identity: 'denied',
 			open: Effect.fail(new ConnectionError({ kind: 'authentication', message: 'Denied' })),
 		})
 		yield* inventory.set('Waiting for inventory')
@@ -836,11 +852,12 @@ await test('session setup runs before listening and releases resources before ea
 	const events: string[] = []
 	const program = Effect.gen(function* () {
 		const session = Option.some({
-			key: 'test',
+			identity: 'test',
 			open: Effect.acquireRelease(
 				Effect.sync(() => {
 					events.push('open')
 					return {
+						session: undefined,
 						listen: Effect.sync(() => {
 							events.push('listen')
 						}).pipe(Effect.andThen(Effect.never)),
@@ -852,8 +869,8 @@ await test('session setup runs before listening and releases resources before ea
 					}),
 			),
 		})
-		const connection = yield* makeSupervisor({
-			whileConnected: Effect.gen(function* () {
+		const connection = yield* makeSupervisor(() =>
+			Effect.gen(function* () {
 				events.push('mount')
 				yield* Effect.addFinalizer(() =>
 					Effect.sync(() => {
@@ -864,7 +881,7 @@ await test('session setup runs before listening and releases resources before ea
 					return yield* new ConnectionError({ kind: 'transient', message: 'Not ready' })
 				}
 			}),
-		})
+		)
 		yield* connection.replace(session)
 		yield* TestClock.adjust(Duration.millis(1))
 		assert.deepEqual(events, ['open', 'mount', 'release', 'close'])
@@ -897,7 +914,7 @@ await test('a session can mount only dynamic controls and disconnect cancels act
 		const inventory = yield* SubscriptionRef.make('input')
 		let cancelled = 0
 		const device = Domain.dynamic(SubscriptionRef.changes(inventory), (name) =>
-			Domain.define({}, () => ({
+			domain({
 				name,
 				actions: {
 					[name]: action({
@@ -913,10 +930,13 @@ await test('a session can mount only dynamic controls and disconnect cancels act
 							),
 					}),
 				},
-			})),
+			}),
 		)
-		const connection = yield* makeSupervisor({ whileConnected: Domain.mount([device]) })
-		const session = Option.some({ key: 'device', open: Effect.succeed({ listen: Effect.never }) })
+		const connection = yield* makeSupervisor(() => Domain.mount([device]))
+		const session = Option.some({
+			identity: 'device',
+			open: Effect.succeed({ session: undefined, listen: Effect.never }),
+		})
 		const tick = TestClock.adjust(Duration.millis(1))
 		yield* connection.replace(session)
 		yield* tick
@@ -958,14 +978,11 @@ await test('slow discovery leaves other domains free to publish and merges with 
 		setPresetDefinitions: () => Effect.void,
 		setVariableDefinitions: () => Effect.void,
 	})
-	const control = (name: string) =>
-		Domain.define({}, () => ({ name, actions: { [name]: action({ name, run: () => Effect.void }) } }))
+	const control = (name: string) => domain({ name, actions: { [name]: action({ name, run: () => Effect.void }) } })
 	const program = Effect.gen(function* () {
 		const ready = yield* Deferred.make<void>()
 		const inventory = yield* SubscriptionRef.make('a')
-		const slow = Domain.dynamic(Stream.make('slow'), (name) =>
-			Deferred.await(ready).pipe(Effect.andThen(control(name))),
-		)
+		const slow = Domain.dynamic(Stream.make('slow'), (name) => Deferred.await(ready).pipe(Effect.as(control(name))))
 		const fast = Domain.dynamic(SubscriptionRef.changes(inventory), control)
 		yield* Domain.mount([slow, fast])
 		const tick = TestClock.adjust(Duration.millis(1))
@@ -985,14 +1002,14 @@ await test('slow discovery leaves other domains free to publish and merges with 
 await test('a stable session reconnects immediately and resets the retry delay', async () => {
 	const statuses: Status[] = []
 	let opens = 0
-	const session: Session = {
-		key: 'stable',
+	const session: Attempt<undefined> = {
+		identity: 'stable',
 		open: Effect.sync(() => {
 			opens++
 			if (opens === 2) {
-				return { listen: Effect.sleep(Duration.seconds(30)) }
+				return { session: undefined, listen: Effect.sleep(Duration.seconds(30)) }
 			}
-			return { listen: opens < 4 ? Effect.void : Effect.never }
+			return { session: undefined, listen: opens < 4 ? Effect.void : Effect.never }
 		}),
 	}
 	const program = Effect.gen(function* () {

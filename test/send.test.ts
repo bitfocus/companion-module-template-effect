@@ -11,6 +11,7 @@ import {
 	variables,
 	type SendStrategy,
 	type Variables,
+	domain,
 } from '../src/module-api/index.ts'
 import { DefaultSend } from '../src/module-api/send.ts'
 import { testApi, withDomains } from './api.ts'
@@ -49,9 +50,9 @@ function run(use: (lamp: Mounted) => Effect.Effect<void>, send?: SendStrategy<Ch
 	const program = Effect.gen(function* () {
 		let mounted: Omit<Mounted, 'sent' | 'press'> | undefined
 		yield* Domain.mount([
-			Domain.define({ state: variables(State, { send }) }, ({ state, refresh }) => {
-				mounted = { state, refresh }
-				return {
+			Effect.map(variables(State, { send }), (state) => {
+				mounted = { state, refresh: (...ids) => state.refresh(...ids) }
+				return domain({
 					name: 'Lamp',
 					variables: state,
 					actions: {
@@ -62,7 +63,7 @@ function run(use: (lamp: Mounted) => Effect.Effect<void>, send?: SendStrategy<Ch
 					},
 					feedbacks: { lit: feedback({ name: 'Lit', style: {}, when: () => Effect.succeed(true) }) },
 					reactions: [state.publish({ level: 0, muted: false })],
-				}
+				})
 			}),
 		])
 		yield* pass(200)

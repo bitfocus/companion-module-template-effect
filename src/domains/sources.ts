@@ -1,38 +1,45 @@
 import { Effect, Option, Record, Ref, Schema, Stream } from 'effect'
 import { ConfigValues, Discovery, sourceChoices, type Source } from '../config.ts'
-import { Device } from '../device.ts'
-import { CurrentConnection, Domain, Field, action, feedback, variables } from '../module-api/index.ts'
+import { RemoteSession } from '../remote-session.ts'
+import { Domain, Field, domain, action, feedback, variables } from '../module-api/index.ts'
 
-// Always available. Pressing it offline logs that the device is disconnected.
-export const discovery = Domain.define({ device: Device }, ({ device }) => ({
+// Needs a session only when it is pressed. Offline, that logs that the remote is disconnected.
+export const discovery = domain({
 	name: 'Source discovery',
 	actions: {
 		requestSources: action({
 			name: 'Request sources',
-			run: () => device.send({ command: 'requestSources' }),
+			run: () => RemoteSession.send({ command: 'requestSources' }),
 		}),
 	},
 	presets: {
 		requestSources: { name: 'Request sources', text: 'Request\nsources', press: { id: 'requestSources' } },
 	},
-}))
+})
 
-// Runs once per connection, because an inventory belongs to the address that sent it.
+// Runs once per session, because an inventory belongs to the address that sent it.
 // The settings can move to another URL while a message from this session is still in flight.
 export const saveInventory = Effect.gen(function* () {
+	const session = yield* RemoteSession
 	const settings = yield* ConfigValues
-	const device = yield* Device
-	const { key: url } = yield* CurrentConnection
 	const save = (inventory: typeof Discovery.Type) =>
 		settings.update((current) =>
-			Option.contains(current.url, url) ? { ...current, detected: { url, device: inventory } } : current,
+			Option.contains(current.url, session.address)
+				? { ...current, detected: { url: session.address, device: inventory } }
+				: current,
 		)
-	yield* device.receive(Discovery).pipe(
-		Stream.runForEach((inventory) =>
-			save(inventory).pipe(Effect.catch((error) => Effect.logWarning(error.message))),
-		),
-		Effect.forkScoped({ startImmediately: true }),
-	)
+	return domain({
+		name: 'Save inventory',
+		reactions: [
+			session
+				.receive(Discovery)
+				.pipe(
+					Stream.runForEach((inventory) =>
+						save(inventory).pipe(Effect.catch((error) => Effect.logWarning(error.message))),
+					),
+				),
+		],
+	})
 })
 
 // The router supplies the IDs and names. Renaming an input must not invalidate saved buttons.
@@ -46,7 +53,8 @@ function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<So
 	const Labels = Schema.Struct(
 		Record.set(labels, 'selectedSource', Schema.String.annotate({ title: 'Selected source' })),
 	)
-	return Domain.define({ state: variables(Labels) }, ({ state, refresh }) => {
+	return Effect.gen(function* () {
+		const state = yield* variables(Labels)
 		const show = Effect.gen(function* () {
 			const current = yield* Ref.get(selected)
 			const active = choices.find(({ id }) => Option.contains(current, id))
@@ -54,7 +62,7 @@ function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<So
 				selectedSource: active?.label ?? '',
 				...Record.map(byVariable, ({ label }) => label),
 			})
-			yield* refresh('sourceSelected')
+			yield* state.refresh('sourceSelected')
 		})
 		const select = Effect.fn('Sources.select')(function* ({ source }: typeof options.Type) {
 			if (!Option.contains(yield* Ref.get(selected), source)) {
@@ -63,7 +71,7 @@ function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<So
 			}
 		}, Effect.uninterruptible)
 
-		return {
+		return domain({
 			name: 'Sources',
 			variables: state,
 			actions: { selectSource: action({ name: 'Select source', options, run: select }) },
@@ -85,7 +93,7 @@ function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<So
 				},
 			]),
 			reactions: [show],
-		}
+		})
 	})
 }
 

@@ -2,46 +2,52 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Effect, Schema } from 'effect'
 import { ConfigValues } from '../src/config.ts'
-import { Device } from '../src/device.ts'
+import { RemoteSession } from '../src/remote-session.ts'
 import { counter } from '../src/domains/counter.ts'
-import { saveInventory } from '../src/domains/sources.ts'
+import { discovery, saveInventory } from '../src/domains/sources.ts'
 import { make } from '../src/main.ts'
 import {
-	Connection,
 	Domain,
 	Field,
+	Rpc,
+	Session,
+	Transport,
 	action,
+	domain,
 	feedback,
 	value,
 	variables,
-	type CurrentConnection,
 } from '../src/module-api/index.ts'
 import type { Runtime } from '../src/module-api/instance.ts'
 
 type Missing<T> = Exclude<Effect.Services<T>, Runtime | (typeof ConfigValues)['Identifier']>
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
 
-// `yarn check:types` fails here if a forgotten service or misplaced session work is no longer noticed.
-await test('the types name every service a module forgot to provide', () => {
-	const incomplete = Effect.all(
-		[
-			Domain.mount([counter]),
-			saveInventory,
-			Connection.webSocket({ client: Device, connectTo: ConfigValues.select(({ url }) => url) }),
-		],
-		{ discard: true },
-	)
-	const provided = incomplete.pipe(Device.provide)
+// `yarn check:types` fails here if misplaced session work is no longer noticed.
+await test('a domain that needs a session only fits under the supervisor of that session', () => {
+	const session = { rpc: RemoteSession, domains: [saveInventory] }
+	const misplaced = Effect.all([Domain.mount([counter, saveInventory]), Session.supervise(session)], {
+		discard: true,
+	})
+	class Twin extends Rpc.Session<Twin>()('test/Twin', {
+		connect: Effect.succeed(Transport.webSocket('ws://twin')),
+		incoming: Schema.String,
+		outgoing: Schema.String,
+	}) {}
+	const wrongRemote = Session.supervise({ rpc: Twin, domains: [saveInventory] })
+	// A domain without needs must not hide the needs of the module around it.
+	const plain = Effect.all([Domain.mount([discovery]), RemoteSession], { discard: true })
 	const checks: [
-		Same<Missing<typeof incomplete>, Device | CurrentConnection>,
-		Same<Missing<typeof provided>, CurrentConnection>,
+		Same<Missing<typeof plain>, RemoteSession>,
+		Same<Missing<typeof misplaced>, RemoteSession>,
+		Same<Missing<typeof wrongRemote>, RemoteSession>,
 		Same<Missing<typeof make>, never>,
-	] = [true, true, true]
+	] = [true, true, true, true]
 	assert.ok(checks.every(Boolean))
 })
 
 await test('presets can only use controls and variables that exist, with the options they need', () => {
-	const uses = { state: variables(Schema.Struct({ level: Schema.Int })) }
+	const level = variables(Schema.Struct({ level: Schema.Int }))
 	const controls = {
 		actions: {
 			dim: action({
@@ -59,43 +65,53 @@ await test('presets can only use controls and variables that exist, with the opt
 	const button = { name: 'Button', text: '' }
 	const dim = { id: 'dim', options: { by: 1 } } as const
 	const domains = [
-		Domain.define(uses, ({ state }) => ({
-			name: 'Lamp',
-			variables: state,
-			...controls,
-			presets: {
-				dim: { name: 'Dim', text: state.text('level'), press: dim, when: { id: 'lit' } },
-				off: { ...button, press: { id: 'off' } },
-			},
-		})),
-		Domain.define(uses, ({ state }) => ({
-			name: 'Lamp',
-			variables: state,
-			...controls,
-			// @ts-expect-error -- The variable does not exist.
-			presets: { a: { ...button, text: state.text('x'), press: dim } },
-		})),
-		Domain.define(uses, ({ state }) => ({
-			name: 'Lamp',
-			variables: state,
-			...controls,
-			// @ts-expect-error -- The action does not exist.
-			presets: { a: { ...button, press: { id: 'dimm' } } },
-		})),
-		Domain.define(uses, ({ state }) => ({
-			name: 'Lamp',
-			variables: state,
-			...controls,
-			// @ts-expect-error -- The action needs options.
-			presets: { a: { ...button, press: { id: 'dim' } } },
-		})),
-		Domain.define(uses, ({ state }) => ({
-			name: 'Lamp',
-			variables: state,
-			...controls,
-			// @ts-expect-error -- A value cannot change the look of a button.
-			presets: { a: { ...button, press: dim, when: { id: 'level' } } },
-		})),
+		Effect.map(level, (state) =>
+			domain({
+				name: 'Lamp',
+				variables: state,
+				...controls,
+				presets: {
+					dim: { name: 'Dim', text: state.text('level'), press: dim, when: { id: 'lit' } },
+					off: { ...button, press: { id: 'off' } },
+				},
+			}),
+		),
+		Effect.map(level, (state) =>
+			domain({
+				name: 'Lamp',
+				variables: state,
+				...controls,
+				// @ts-expect-error -- The variable does not exist.
+				presets: { a: { ...button, text: state.text('x'), press: dim } },
+			}),
+		),
+		Effect.map(level, (state) =>
+			domain({
+				name: 'Lamp',
+				variables: state,
+				...controls,
+				// @ts-expect-error -- The action does not exist.
+				presets: { a: { ...button, press: { id: 'dimm' } } },
+			}),
+		),
+		Effect.map(level, (state) =>
+			domain({
+				name: 'Lamp',
+				variables: state,
+				...controls,
+				// @ts-expect-error -- The action needs options.
+				presets: { a: { ...button, press: { id: 'dim' } } },
+			}),
+		),
+		Effect.map(level, (state) =>
+			domain({
+				name: 'Lamp',
+				variables: state,
+				...controls,
+				// @ts-expect-error -- A value cannot change the look of a button.
+				presets: { a: { ...button, press: dim, when: { id: 'level' } } },
+			}),
+		),
 	]
 	assert.equal(domains.length, 5)
 	// @ts-expect-error -- The value does not match its schema.

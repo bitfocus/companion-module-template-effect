@@ -1,12 +1,17 @@
 import type { InstanceBase } from '@companion-module/base'
-import { Effect, Layer, Stream } from 'effect'
+import { Effect, Layer, Schema, Stream } from 'effect'
 import { DomainRegistry } from '../src/module-api/domain-registry.ts'
 import ModuleInstance from '../src/entrypoint.ts'
 import { ModuleApi, ActionContext, type Selection, type Settings } from '../src/module-api/index.ts'
-import type { Device } from '../src/device.ts'
+import { ModuleContext } from '../src/module-api/module-context.ts'
+import type { RemoteSession } from '../src/remote-session.ts'
 
 // Isolated domain tests run without ModuleBase. Match its instance scope.
-export const withDomains = Effect.provideServiceEffect(DomainRegistry, DomainRegistry.make)
+export const withDomains = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+	effect.pipe(
+		Effect.provideServiceEffect(DomainRegistry, DomainRegistry.make),
+		Effect.provideService(ModuleContext, testModule()),
+	)
 
 // Keep the real schema codecs and override only the host operations under test.
 export function testApi(
@@ -59,15 +64,26 @@ export function testSettings<C>(config: C): Settings<C> {
 		onConfigure: () => Effect.void,
 		get: Effect.succeedSome(value),
 		changes: Stream.make(value),
-		updated: Stream.never,
 	})
 	return { ...view(config), select: (selector) => view(selector(config)), update: () => Effect.void }
 }
 
-export const testDevice = (overrides: Partial<Device['Service']> = {}): Device['Service'] => ({
-	receive: () => Stream.never,
+// A module that never changes its settings, for domains that use a session only now and then.
+export const testModule = (): ModuleContext['Service'] => ({
+	isConfigured: Effect.succeed(true),
+	onConfigure: () => Effect.void,
+	updated: Stream.never,
+})
+
+// A session that has already received these messages.
+export const testSession = (
+	messages: readonly unknown[] = [],
+	overrides: Partial<RemoteSession['Service']> = {},
+): RemoteSession['Service'] => ({
+	address: 'ws://test',
+	login: undefined,
+	receive: (schema) => Stream.fromIterable(messages).pipe(Stream.filter(Schema.is(schema))),
 	send: () => Effect.void,
 	request: () => Effect.never,
-	session: ({ key }) => ({ key, open: Effect.never }),
 	...overrides,
 })

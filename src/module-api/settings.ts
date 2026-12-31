@@ -29,7 +29,7 @@ export const generateConfig = <S extends Form>(config: ConfigEffect<S>, current:
 	Effect.provideService(config, CurrentConfig, current)
 
 // The message is for the person at the settings form. The details are for the log.
-class InvalidSettings extends Schema.TaggedError<InvalidSettings, { readonly brand: unique symbol }>()(
+export class InvalidSettings extends Schema.TaggedError<InvalidSettings, { readonly brand: unique symbol }>()(
 	'InvalidSettings',
 	{ message: Schema.String, details: Schema.String },
 ) {}
@@ -53,8 +53,6 @@ export interface Selection<A> {
 	readonly onConfigure: (listener: Configure<A>) => Effect.Effect<void, never, Scope.Scope>
 	readonly get: Effect.Effect<Option.Option<A>>
 	readonly changes: Stream.Stream<A>
-	// Emits after the module saved settings itself. Saves from the form go to onConfigure.
-	readonly updated: Stream.Stream<void>
 }
 
 export interface Settings<C> extends Selection<C> {
@@ -67,7 +65,22 @@ export interface Settings<C> extends Selection<C> {
 export function configValues<S extends Form>(schema: ConfigEffect<S>) {
 	return class ConfigValues extends Context.Service<ConfigValues, Settings<S['Type']>>()('companion/ConfigValues') {
 		static readonly schema = schema
-		// Follow part of the settings without reading the service first.
+		/** Follows part of the settings. */
+		/** Reads part of the settings now. Fails while they are invalid. */
+		static readonly read = <A>(selector: (config: S['Type']) => A) =>
+			this.use((settings) =>
+				Effect.flatMap(
+					settings.get,
+					Option.match({
+						onNone: () =>
+							new InvalidSettings({
+								message: 'Check the settings first.',
+								details: 'The settings are not valid.',
+							}),
+						onSome: (config) => Effect.succeed(selector(config)),
+					}),
+				),
+			)
 		static readonly select = <A>(selector: (config: S['Type']) => A) =>
 			this.use((settings) => Effect.succeed(settings.select(selector)))
 	}
@@ -205,10 +218,6 @@ export const makeSettings = Effect.fn('Module.settings')(function* <S extends Fo
 			Stream.filter(Option.isSome),
 			Stream.map((some) => some.value),
 		),
-		updated: SubscriptionRef.changes(updates).pipe(
-			Stream.drop(1),
-			Stream.map(() => undefined),
-		),
 	}
 	const settings: Settings<C> = {
 		...current,
@@ -216,9 +225,12 @@ export const makeSettings = Effect.fn('Module.settings')(function* <S extends Fo
 			onConfigure: (listener) => current.onConfigure((config) => listener(Option.map(config, selector))),
 			get: current.get.pipe(Effect.map(Option.map(selector))),
 			changes: current.changes.pipe(Stream.map(selector), Stream.changes),
-			updated: current.updated,
 		}),
 		update: (change) => update(change).pipe(Effect.andThen(SubscriptionRef.update(updates, (count) => count + 1))),
 	}
-	return { settings, accept, notify }
+	const updated = SubscriptionRef.changes(updates).pipe(
+		Stream.drop(1),
+		Stream.map(() => undefined),
+	)
+	return { settings, accept, notify, updated }
 })

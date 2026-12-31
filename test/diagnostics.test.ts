@@ -3,7 +3,6 @@ import { test, type TestContext } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { Deferred, Effect, Option, Schema } from 'effect'
 import { BaseConfig } from '../src/config.ts'
-import { Device } from '../src/device.ts'
 import {
 	ConnectionError,
 	Domain,
@@ -11,12 +10,15 @@ import {
 	Module,
 	ModuleStatus,
 	Status,
+	Rpc,
+	Session,
 	type Transport,
 	action,
 	variables,
 	type SendStrategy,
+	domain,
 } from '../src/module-api/index.ts'
-import { makeSupervisor } from '../src/module-api/connection.ts'
+import { makeSupervisor, type Attempt } from '../src/module-api/session.ts'
 import { toCompanion, type Runtime } from '../src/module-api/instance.ts'
 import { startModule } from './harness.ts'
 
@@ -36,15 +38,22 @@ const settle = async () => {
 }
 
 const runs = (name: string, run: Effect.Effect<void>) =>
-	Domain.define({}, () => ({ name, actions: { run: action({ name, run: () => run }) } }))
+	domain({ name, actions: { run: action({ name, run: () => run }) } })
 
-const connect = (transport: Pick<Transport, 'open'>, whileConnected = Effect.void as Effect.Effect<void>) =>
-	Effect.gen(function* () {
-		const device = yield* Device
-		const connection = yield* makeSupervisor({ whileConnected })
-		yield* connection.replace(Option.some(device.session({ key: 'test', ...transport })))
-	})
-const idle = Effect.succeed({ listen: () => Effect.never, write: () => Effect.void })
+// A session over a transport that the test controls.
+const connect = (open: Transport['open']) => {
+	class Remote extends Rpc.Session<Remote>()('test/Remote', {
+		connect: Effect.succeed({ key: 'test', open }),
+		incoming: Schema.Struct({ amount: Schema.Int }),
+		outgoing: Schema.String,
+	}) {}
+	return Session.supervise({ rpc: Remote })
+}
+// Skips the RPC, for tests that are only about the supervisor.
+const attempt = (listen: Effect.Effect<void, ConnectionError>): Attempt<undefined> => ({
+	identity: 'test',
+	open: Effect.succeed({ session: undefined, listen }),
+})
 
 await test('a module without a connection reports that it is ready', async (t) => {
 	const { instance, statuses } = start(t, Effect.void)
@@ -60,7 +69,7 @@ await test('a module that already reported a status keeps it', async (t) => {
 })
 
 await test('a module with a connection never looks ready before it has connected', async (t) => {
-	const make = connect({ open: Effect.never }).pipe(Device.provide)
+	const make = connect(Effect.never)
 	const { instance, statuses } = start(t, make)
 	await instance.init({}, true)
 	await settle()
@@ -88,8 +97,8 @@ await test('invalid settings name each field without revealing its value', async
 await test('a crash while mounting session controls is logged with its cause', async (t) => {
 	const make = Effect.gen(function* () {
 		yield* Domain.mount([runs('First', Effect.void)])
-		const connection = yield* makeSupervisor({ whileConnected: Domain.mount([runs('Second', Effect.void)]) })
-		yield* connection.replace(Option.some({ key: 'test', open: Effect.succeed({ listen: Effect.never }) }))
+		const connection = yield* makeSupervisor(() => Domain.mount([runs('Second', Effect.void)]))
+		yield* connection.replace(Option.some(attempt(Effect.never)))
 	})
 	const { instance, statuses, logs } = start(t, make)
 	await instance.init({}, true)
@@ -98,24 +107,13 @@ await test('a crash while mounting session controls is logged with its cause', a
 	assert.match(logs.join('\n'), /^error .*Duplicate action id "run"/m)
 })
 
-await test('a device that closed too early is reported instead of dropping its messages', async (t) => {
-	const { instance, statuses, logs } = start(
-		t,
-		connect({ open: idle }).pipe(Effect.provideServiceEffect(Device, Effect.scoped(Device.make))),
-	)
-	await instance.init({}, true)
-	await settle()
-	assert.equal(statuses.at(-1)?.[0], Status.ConnectionFailure)
-	assert.match(logs.join('\n'), /^error .*Device\.provide/m)
-})
-
 await test('a rejected device message is logged with the reason', async (t) => {
 	const open = Effect.succeed({
 		listen: (receive: (message: string) => Effect.Effect<void>) =>
 			Effect.forEach(['{', '{"amount":"3"}'], receive).pipe(Effect.andThen(Effect.never)),
 		write: () => Effect.void,
 	})
-	const { instance, logs } = start(t, connect({ open }).pipe(Device.provide))
+	const { instance, logs } = start(t, connect(open))
 	await instance.init({}, true)
 	await settle()
 	const rejected = logs.filter((line) => line.startsWith('warn'))
@@ -127,10 +125,8 @@ await test('a rejected device message is logged with the reason', async (t) => {
 await test('an action interrupted by a disconnect ends with a clear warning', async (t) => {
 	const dropped = await Effect.runPromise(Deferred.make<void, ConnectionError>())
 	const make = Effect.gen(function* () {
-		const connection = yield* makeSupervisor({ whileConnected: Domain.mount([runs('Slow', Effect.never)]) })
-		yield* connection.replace(
-			Option.some({ key: 'test', open: Effect.succeed({ listen: Deferred.await(dropped) }) }),
-		)
+		const connection = yield* makeSupervisor(() => Domain.mount([runs('Slow', Effect.never)]))
+		yield* connection.replace(Option.some(attempt(Deferred.await(dropped))))
 	})
 	const { instance, logs, press } = start(t, make)
 	await instance.init({}, true)
@@ -143,10 +139,12 @@ await test('an action interrupted by a disconnect ends with a clear warning', as
 })
 
 await test('variables that a domain forgets to return are reported', async (t) => {
-	const forgetful = Domain.define({ state: variables(Schema.Struct({ level: Schema.Int })) }, ({ state }) => ({
-		name: 'Lamp',
-		reactions: [state.publish({ level: 1 })],
-	}))
+	const forgetful = Effect.map(variables(Schema.Struct({ level: Schema.Int })), (state) =>
+		domain({
+			name: 'Lamp',
+			reactions: [state.publish({ level: 1 })],
+		}),
+	)
 	const { instance } = start(t, Domain.mount([forgetful]))
 	await assert.rejects(instance.init({}, true), /Domain "Lamp" creates variables but does not return them/)
 })
@@ -158,14 +156,16 @@ await test('the module chooses how variables are sent, also for domains of a con
 		return changes
 	}
 	const lamp = (name: string) =>
-		Domain.define({ state: variables(Schema.Struct({ [name]: Schema.Int })) }, ({ state }) => ({
-			name,
-			variables: state,
-		}))
+		Effect.map(variables(Schema.Struct({ [name]: Schema.Int })), (state) =>
+			domain({
+				name,
+				variables: state,
+			}),
+		)
 	const make = Effect.gen(function* () {
 		yield* Domain.mount([lamp('always')])
-		const connection = yield* makeSupervisor({ whileConnected: Domain.mount([lamp('session')]) })
-		yield* connection.replace(Option.some({ key: 'test', open: Effect.succeed({ listen: Effect.never }) }))
+		const connection = yield* makeSupervisor(() => Domain.mount([lamp('session')]))
+		yield* connection.replace(Option.some(attempt(Effect.never)))
 	})
 	const { instance } = start(t, make, BaseConfig, send)
 	await instance.init({}, true)

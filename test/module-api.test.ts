@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Effect, Option, Redacted, Schema, Stream } from 'effect'
-import { testApi } from './api.ts'
+import { ModuleContext } from '../src/module-api/module-context.ts'
+import { testApi, testModule } from './api.ts'
 import ModuleInstance from '../src/entrypoint.ts'
 import { InstanceBase } from '@companion-module/base'
 import { toCompanion } from '../src/module-api/instance.ts'
@@ -16,6 +17,7 @@ import {
 	action,
 	value,
 	variables,
+	domain,
 } from '../src/module-api/index.ts'
 
 await test('the schema drives form defaults and secret storage', async (t) => {
@@ -93,7 +95,7 @@ await test('a scoped shared socket streams datagrams, sends packets and leaves t
 })
 
 await test('value feedbacks validate options, encode the result and retire with their domain', async () => {
-	const domain = Domain.define({}, () => ({
+	const readout = domain({
 		name: 'Readout',
 		feedbacks: {
 			read: value({
@@ -103,7 +105,7 @@ await test('value feedbacks validate options, encode the result and retire with 
 				read: ({ channel }) => Effect.succeed(BigInt(channel)),
 			}),
 		},
-	}))
+	})
 	const event = (channel: number) => ({
 		id: 'test',
 		controlId: 'button',
@@ -115,7 +117,7 @@ await test('value feedbacks validate options, encode the result and retire with 
 	const program = Effect.gen(function* () {
 		const read = yield* Effect.scoped(
 			Effect.gen(function* () {
-				const { install } = yield* domain
+				const { install } = readout
 				const { read } = (yield* install).feedbacks
 				assert.ok(read && read.type === 'value')
 				assert.equal(yield* read.callback(event(2)), '2')
@@ -125,18 +127,22 @@ await test('value feedbacks validate options, encode the result and retire with 
 		)
 		assert.equal(yield* read.callback(event(2)), null)
 	})
-	await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(testApi())))
+	await Effect.runPromise(
+		program.pipe(Effect.scoped, Effect.provideService(ModuleContext, testModule()), Effect.provide(testApi())),
+	)
 })
 
 await test('domains share one registration and conflicting IDs are rejected', async (t) => {
 	const config = Schema.Struct({})
-	function domain(name: string, id: string) {
-		return Domain.define({ state: variables(Schema.Struct({ [id]: Schema.BigInt })) }, ({ state }) => ({
-			name,
-			variables: state,
-			actions: { [id]: action({ name, run: () => Effect.void }) },
-			reactions: [state.publish({ [id]: 1n })],
-		}))
+	function bigint(name: string, id: string) {
+		return Effect.map(variables(Schema.Struct({ [id]: Schema.BigInt })), (state) =>
+			domain({
+				name,
+				variables: state,
+				actions: { [id]: action({ name, run: () => Effect.void }) },
+				reactions: [state.publish({ [id]: 1n })],
+			}),
+		)
 	}
 	const host = {
 		_isInstanceContext: true,
@@ -149,10 +155,10 @@ await test('domains share one registration and conflicting IDs are rejected', as
 		setVariableValues: t.mock.fn(),
 		updateStatus: t.mock.fn(),
 	}
-	const audio = domain('Audio', 'audio')
+	const audio = bigint('Audio', 'audio')
 	const { Instance } = toCompanion({
 		config: Module.configValues(Effect.succeed(config)),
-		make: Domain.mount([audio, domain('Video', 'video')]),
+		make: Domain.mount([audio, bigint('Video', 'video')]),
 	})
 	const instance = new Instance(host)
 	t.after(() => instance.destroy())
@@ -167,7 +173,7 @@ await test('domains share one registration and conflicting IDs are rejected', as
 	)
 	const conflict = toCompanion({
 		config: Module.configValues(Effect.succeed(config)),
-		make: Domain.mount([audio, domain('Video', 'audio')]),
+		make: Domain.mount([audio, bigint('Video', 'audio')]),
 	})
 	const duplicate = new conflict.Instance(host)
 	t.after(() => duplicate.destroy())
@@ -176,13 +182,15 @@ await test('domains share one registration and conflicting IDs are rejected', as
 
 await test('mounts merge by scope and a rename refreshes only the remaining presets', async (t) => {
 	const controls = (name: string) =>
-		Domain.define({ state: variables(Schema.Struct({ [name]: Schema.Int })) }, ({ state }) => ({
-			name,
-			variables: state,
-			actions: { [name]: action({ name, run: () => Effect.void }) },
-			presets: { [name]: { name, text: state.text(name), press: { id: name } } },
-			reactions: [state.publish({ [name]: 0 })],
-		}))
+		Effect.map(variables(Schema.Struct({ [name]: Schema.Int })), (state) =>
+			domain({
+				name,
+				variables: state,
+				actions: { [name]: action({ name, run: () => Effect.void }) },
+				presets: { [name]: { name, text: state.text(name), press: { id: name } } },
+				reactions: [state.publish({ [name]: 0 })],
+			}),
+		)
 	const definition = Module.define({
 		config: Module.configValues(Effect.succeed(Schema.Struct({}))),
 		make: Effect.gen(function* () {
@@ -418,7 +426,7 @@ await test('reactions run after registration, report failures independently and 
 		Effect.sync(() => {
 			events.push(event)
 		})
-	const domain = Domain.define({}, () => ({
+	const meters = domain({
 		name: 'Meters',
 		reactions: [
 			new ConnectionError({ kind: 'transient', message: 'meter unavailable' }),
@@ -428,10 +436,10 @@ await test('reactions run after registration, report failures independently and 
 				return yield* Effect.never
 			}),
 		],
-	}))
+	})
 	const { Instance } = toCompanion({
 		config: Module.configValues(Effect.succeed(Schema.Struct({}))),
-		make: Domain.mount([domain]),
+		make: Domain.mount([meters]),
 	})
 	const instance = new Instance({
 		_isInstanceContext: true,

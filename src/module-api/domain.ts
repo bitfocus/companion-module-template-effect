@@ -17,9 +17,10 @@ import {
 	type Installed,
 	type Reaction,
 } from './domain-registry.ts'
-import { isVariables, withLabel, type VariableSchema, type Variables } from './domain-variables.ts'
+import { CreatedVariables, withLabel, type VariableSchema, type Variables } from './domain-variables.ts'
 import { Json } from './json.ts'
 import { ModuleApi } from './module-api.ts'
+import { ModuleContext } from './module-context.ts'
 
 type NoFields = Schema.Struct<{}>
 const noFields: NoFields = Schema.Struct({})
@@ -27,12 +28,13 @@ const noFields: NoFields = Schema.Struct({})
 interface Message {
 	readonly message: string
 }
-type Services = Scope.Scope | ModuleApi | ModuleStatus
 // The event is missing when a test calls a control directly.
 type Run<Input, Output, Event, E, R> = (input: Input, event?: Omit<Event, 'options'>) => Effect.Effect<Output, E, R>
 
 // What a control needs from the domain it is mounted in.
 interface Host {
+	// Actions can use a session that opens later, through the module they belong to.
+	readonly module: ModuleContext['Service']
 	// The next action of the same button can use the variables, so they must be up to date by then.
 	readonly sendChanges: Effect.Effect<void>
 	readonly lifetime: Scope.Scope
@@ -43,22 +45,22 @@ interface Host {
 interface Control<Input> {
 	encodeOptions(input: Input): Effect.Effect<JsonObject, Schema.SchemaError>
 }
-export interface Action<Input, E = Message, R = Services | ActionContext> extends Control<Input> {
+export interface Action<Input, E = Message, R = DomainServices | ActionContext> extends Control<Input> {
 	run(input: Input, event?: Omit<CompanionActionEvent, 'options'>): Effect.Effect<void, E, R>
 	install(host: Host, id: string): ActionDefinition
 }
-export interface Feedback<Input, E = Message, R = Services> extends Control<Input> {
+export interface Feedback<Input, E = Message, R = DomainServices> extends Control<Input> {
 	readonly style: CompanionFeedbackButtonStyleResult
 	when(input: Input, event?: Omit<CompanionFeedbackInfo, 'options'>): Effect.Effect<boolean, E, R>
 	install(host: Host, id: string): FeedbackDefinition
 }
-export interface Value<Input, Result = unknown, E = Message, R = Services> extends Control<Input> {
+export interface Value<Input, Result = unknown, E = Message, R = DomainServices> extends Control<Input> {
 	read(input: Input, event?: Omit<CompanionFeedbackInfo, 'options'>): Effect.Effect<Result, E, R>
 	install(host: Host, id: string): FeedbackDefinition
 }
 
 function callback<Input, Result, Output, Event extends { options: unknown }, E extends Message, R>(
-	{ lifetime, callbacks }: Host,
+	{ module, lifetime, callbacks }: Host,
 	id: string,
 	control: {
 		readonly options: Schema.Decoder<Input>
@@ -77,6 +79,7 @@ function callback<Input, Result, Output, Event extends { options: unknown }, E e
 			}
 			const run = decode(event.options).pipe(
 				Effect.flatMap((input) => control.run(input, event)),
+				Effect.provideService(ModuleContext, module),
 				Effect.flatMap(control.encode),
 				Effect.catch((error) => stop(error.message)),
 			)
@@ -106,7 +109,7 @@ function callback<Input, Result, Output, Event extends { options: unknown }, E e
 export function action<
 	S extends Form = NoFields,
 	E extends Message = never,
-	R extends Services | ActionContext = never,
+	R extends DomainServices | ActionContext = never,
 >(control: {
 	readonly name: string
 	readonly options?: S
@@ -130,7 +133,11 @@ export function action<
 }
 
 /** Changes the look of a button while `when` is true. */
-export function feedback<S extends Form = NoFields, E extends Message = never, R extends Services = never>(control: {
+export function feedback<
+	S extends Form = NoFields,
+	E extends Message = never,
+	R extends DomainServices = never,
+>(control: {
 	readonly name: string
 	readonly options?: S
 	readonly style: CompanionFeedbackButtonStyleResult
@@ -156,7 +163,7 @@ export function value<
 	Result,
 	S extends Form = NoFields,
 	E extends Message = never,
-	R extends Services = never,
+	R extends DomainServices = never,
 >(control: {
 	readonly name: string
 	readonly options?: S
@@ -198,27 +205,24 @@ interface AnyPreset {
 	readonly when?: { readonly id: string; readonly options?: unknown }
 }
 
-interface Mountable {
-	readonly install: Effect.Effect<Installed, never, ModuleApi | Scope.Scope>
+// What every mounted domain can use without asking for it.
+export type DomainServices = ModuleApi | ModuleStatus | ModuleContext | Scope.Scope
+
+// Any domain, whatever its controls are.
+interface DomainLike {
+	readonly name: string
+	readonly variables: object | undefined
+	readonly install: Effect.Effect<Installed, never, ModuleApi | ModuleContext | Scope.Scope>
 }
 /** What a domain returns. Tests can use it directly, without Companion. */
-export interface DomainValue<A, F, V, X = Reaction> extends Mountable {
-	readonly name: string
-	readonly variables: V
+export interface DomainValue<A, F, V, X = Reaction> extends DomainLike {
+	readonly variables: V & (object | undefined)
 	readonly actions: A
 	readonly feedbacks: F
 	readonly reactions: readonly X[]
 }
-type Mounted<R> = Effect.Effect<Mountable | Dynamic<R>, never, Services | R>
-
-type Uses = Record<string, Effect.Effect<unknown, never, unknown>>
-type Used<U extends Uses> = { readonly [K in keyof U]: Effect.Success<U[K]> }
-
-function resolve<U extends Uses>(uses: U): Effect.Effect<Used<U>, never, Effect.Services<U[keyof U]>>
-function resolve(uses: Uses) {
-	// oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- The signature above names the services.
-	return Effect.all(uses)
-}
+/** A domain, or an Effect that returns one. */
+export type Mountable<R> = DomainLike | Effect.Effect<DomainLike | Dynamic<R>, never, DomainServices | R>
 
 interface Built<A, F, V, X, P = Preset<NoInfer<A>, NoInfer<F>>> {
 	readonly name: string
@@ -229,140 +233,138 @@ interface Built<A, F, V, X, P = Preset<NoInfer<A>, NoInfer<F>>> {
 	readonly reactions?: readonly X[]
 	readonly definitions?: Definitions
 }
-interface Tools {
-	/** Asks Companion to check these feedbacks again. */
-	readonly refresh: (...ids: [string, ...string[]]) => Effect.Effect<void>
-}
 
 /**
- * A domain is an Effect that returns its controls. The first argument lists the services and state it
- * uses, and the second receives them by name.
+ * Describes the controls of one topic. A domain that needs services or state is an Effect that returns this.
  */
-function define<
-	const U extends Uses,
+export function domain<
 	A extends Actions = {},
 	F extends Feedbacks = {},
 	V extends Variables<VariableSchema> | undefined = undefined,
 	X extends Reaction = never,
->(
-	uses: U,
-	build: (used: Used<U> & Tools) => Built<A, F, V, X>,
-): Effect.Effect<DomainValue<A, F, V, X>, never, Effect.Services<U[keyof U]>>
-function define(
-	uses: Uses,
-	build: (
-		used: Record<string, unknown> & Tools,
-	) => Built<Actions, Feedbacks, Variables<VariableSchema> | undefined, Reaction, AnyPreset>,
-) {
-	const assemble = (used: Record<string, unknown>) => {
-		let connected: ModuleApi['Service'] | undefined
-		let published: Variables<VariableSchema> | undefined
-		const domain = build({
-			...used,
-			refresh: (...ids) =>
-				Effect.suspend(() => published?.refresh(ids) ?? connected?.checkFeedbacks(...ids) ?? Effect.void),
+>(controls: Built<A, F, V, X>): DomainValue<A, F, V, X>
+export function domain({
+	name,
+	variables,
+	reactions = [],
+	definitions,
+	presets = {},
+	actions = {},
+	feedbacks = {},
+}: Built<Actions, Feedbacks, Variables<VariableSchema> | undefined, Reaction, AnyPreset>) {
+	const install = Effect.gen(function* () {
+		const lifetime = yield* Effect.scope
+		const api = yield* ModuleApi
+		const host: Host = {
+			module: yield* ModuleContext,
+			sendChanges: variables?.flush ?? Effect.void,
+			lifetime,
+			callbacks: Option.getOrElse(yield* CallbackScope, () => lifetime),
+		}
+		const connect = variables?.connect({
+			api,
+			// An action can outlive its controls. The rebuilt ones own these variables now.
+			isOpen: () => !Predicate.isTagged(lifetime.state, 'Closed'),
 		})
-		const { name, reactions = [], definitions, presets = {}, actions = {}, feedbacks = {} } = domain
-		published = domain.variables
-		const live = domain.variables
-
-		const forgotten = Object.values(used).some((item) => item !== live && isVariables(item))
-
-		const install = Effect.gen(function* () {
-			if (forgotten) {
-				return yield* Effect.die(
-					new Error(`Domain "${name}" creates variables but does not return them, so nobody would see them.`),
-				)
-			}
-			const lifetime = yield* Effect.scope
-			const api = yield* ModuleApi
-			const host: Host = {
-				sendChanges: live?.flush ?? Effect.void,
-				lifetime,
-				callbacks: Option.getOrElse(yield* CallbackScope, () => lifetime),
-			}
-			connected = api
-			const connect = live?.connect({
-				api,
-				// An action can outlive its controls. The rebuilt ones own these variables now.
-				isOpen: () => !Predicate.isTagged(lifetime.state, 'Closed'),
-			})
-			return {
-				name,
-				definitions,
-				// Reactions start in order, so the last one sends all initial values together.
-				reactions: live && connect ? [connect, ...reactions, live.flush] : reactions,
-				actions: Record.map(actions, (control, id) => control.install(host, id)),
-				feedbacks: Record.map(feedbacks, (control, id) => control.install(host, id)),
-				variables: Record.map(live?.schema.fields ?? {}, (field, id) => ({
-					name: Schema.resolveAnnotations(field)?.title ?? id,
-				})),
-				presets: Effect.fn('Domain.presets')(function* (label: string) {
-					const result: CompanionPresetDefinitions = {}
-					for (const [id, { name, text, press, when }] of Object.entries(presets)) {
-						const options = yield* actions[press.id].encodeOptions(press.options ?? {})
-						const lit = when && feedbacks[when.id]
-						const active = lit &&
-							'style' in lit && {
-								feedbackId: when.id,
-								options: yield* lit.encodeOptions(when.options ?? {}),
-								style: lit.style,
-							}
-						result[id] = {
-							type: 'simple',
-							name,
-							style: {
-								text: withLabel(text, label),
-								size: 'auto',
-								color: 0xffffff,
-								bgcolor: 0x142338,
-								show_topbar: false,
-							},
-							steps: [{ down: [{ actionId: press.id, options }], up: [] }],
-							feedbacks: active ? [active] : [],
+		return {
+			name,
+			definitions,
+			// Reactions start in order, so the last one sends all initial values together.
+			reactions: variables && connect ? [connect, ...reactions, variables.flush] : reactions,
+			actions: Record.map(actions, (control, id) => control.install(host, id)),
+			feedbacks: Record.map(feedbacks, (control, id) => control.install(host, id)),
+			variables: Record.map(variables?.schema.fields ?? {}, (field, id) => ({
+				name: Schema.resolveAnnotations(field)?.title ?? id,
+			})),
+			presets: Effect.fn('Domain.presets')(function* (label: string) {
+				const result: CompanionPresetDefinitions = {}
+				for (const [id, { name, text, press, when }] of Object.entries(presets)) {
+					const options = yield* actions[press.id].encodeOptions(press.options ?? {})
+					const lit = when && feedbacks[when.id]
+					const active = lit &&
+						'style' in lit && {
+							feedbackId: when.id,
+							options: yield* lit.encodeOptions(when.options ?? {}),
+							style: lit.style,
 						}
+					result[id] = {
+						type: 'simple',
+						name,
+						style: {
+							text: withLabel(text, label),
+							size: 'auto',
+							color: 0xffffff,
+							bgcolor: 0x142338,
+							show_topbar: false,
+						},
+						steps: [{ down: [{ actionId: press.id, options }], up: [] }],
+						feedbacks: active ? [active] : [],
 					}
-					return result
-				}, Effect.orDie),
-			}
-		})
-		return { name, reactions, install, actions, feedbacks, variables: live }
-	}
-	// oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- The signature above names the services.
-	return resolve(uses).pipe(Effect.map(assemble), Effect.withSpan('Domain.define'))
+				}
+				return result
+			}, Effect.orDie),
+		}
+	})
+	return { name, reactions, install, actions, feedbacks, variables }
 }
 
+// Runs the Effect of a domain, and reports variables that it created without returning them.
+const checked = Effect.fn('Domain.build')(function* <T extends DomainLike | Dynamic<unknown>, R>(
+	source: Effect.Effect<T, never, R>,
+) {
+	const created = new Set<object>()
+	const entry = yield* source.pipe(Effect.provideService(CreatedVariables, created))
+	if ('install' in entry) {
+		if (entry.variables) {
+			created.delete(entry.variables)
+		}
+		if (created.size) {
+			return yield* Effect.die(
+				new Error(
+					`Domain "${entry.name}" creates variables but does not return them, so nobody would see them.`,
+				),
+			)
+		}
+	}
+	return entry
+})
+
+type Source<R> = DomainLike | Effect.Effect<DomainLike, never, DomainServices | R>
+const install = <R>(source: Source<R>): Effect.Effect<Installed, never, DomainServices | R> =>
+	Effect.flatMap(checked(Effect.isEffect(source) ? source : Effect.succeed(source)), (entry) => entry.install)
+const isSource = <R>(next: Source<R> | readonly Source<R>[]): next is Source<R> =>
+	Effect.isEffect(next) || 'install' in next
+
 const installed = <R>(
-	entry: Mountable | Dynamic<R>,
-): Effect.Effect<Installed | Dynamic<R>, never, ModuleApi | Scope.Scope> =>
+	entry: DomainLike | Dynamic<R>,
+): Effect.Effect<Installed | Dynamic<R>, never, ModuleApi | ModuleContext | Scope.Scope> =>
 	'install' in entry ? entry.install : Effect.succeed(entry)
+const mountable = <R>(source: Mountable<R>): Effect.Effect<Installed | Dynamic<R>, never, DomainServices | R> =>
+	Effect.isEffect(source) ? Effect.flatMap(checked(source), installed) : source.install
+
+// Inside Effect.all, TypeScript would infer an unused parameter as any and hide missing services.
+// NoInfer would prevent that too, but then nothing could provide them.
+export type Needs<R> = [R][R extends unknown ? 0 : never]
 
 export const Domain = {
-	mount: <R = never>(domains: readonly Mounted<R>[]) =>
-		DomainRegistry.use((registry) => registry.mount(domains.map(Effect.flatMap(installed)))),
-	/** Builds controls from the latest snapshot of a stream, such as a discovered list. */
+	mount: <R = never>(
+		domains: readonly Mountable<R>[],
+	): Effect.Effect<void, never, DomainServices | DomainRegistry | Needs<R>> =>
+		DomainRegistry.use((registry) => registry.mount(domains.map(mountable))),
+	/** Builds domains from the latest snapshot of a stream, such as a discovered list. */
 	dynamic: <A, R = never>(
 		changes: Stream.Stream<A, never, R>,
-		build: (
-			snapshot: A,
-		) =>
-			| Effect.Effect<Mountable, never, Services | R>
-			| readonly Effect.Effect<Mountable, never, Services | R>[]
-			| undefined,
-	) =>
+		build: (snapshot: A) => Source<R> | readonly Source<R>[] | undefined,
+	): Effect.Effect<Dynamic<R>> =>
 		Effect.succeed({
 			changes: changes.pipe(
 				Stream.changes,
 				Stream.map((snapshot) =>
 					Effect.suspend(() => {
 						const next = build(snapshot) ?? []
-						return Effect.forEach(
-							Effect.isEffect(next) ? [next] : next,
-							Effect.flatMap(({ install }) => install),
-						)
+						return Effect.forEach(isSource(next) ? [next] : next, install)
 					}),
 				),
 			),
 		}),
-	define,
 }

@@ -1,0 +1,31 @@
+# Effect Counter
+
+Set **Target count** to a whole number from 1 to 9999. The default is 10. Leave **Counter WebSocket URL** blank to count locally. Changing the target keeps the count. Automatic reconnects keep the count. Restarting the module resets it.
+
+## Presets
+
+- **Count up** adds one, shows the count and target, and turns green once the count reaches the target.
+- **Reset count** sets the count to zero and keeps the remote activity history.
+- **Clear remote activity** appears while connected and shows the number of updates and the last increment for this session. It turns blue when updates arrive. Press it to clear the history and keep the count.
+
+## Remote input
+
+Enter a trusted WebSocket address starting with `ws://` or `wss://`. Prefer `wss://` on a network. Send one JSON object per message, for example `{"amount":3}`. The amount must be a whole number from 1 to 9999. Every valid message adds to the count and updates the activity history. Local presses do not change that history.
+
+The connection retries temporary failures automatically. Local buttons still work during an outage. Remote activity values clear on disconnect and start from zero on reconnect. Messages sent while disconnected may be missed. Correct the settings and save again if Companion reports a configuration or authentication error.
+
+## Custom buttons
+
+Use **Add to count** to add a whole number from 1 to 9999. Use **Count has reached the target** or **Received a remote update** to change a button's appearance.
+
+For a connection labeled `counter`, use `$(counter:count)`, `$(counter:target)`, `$(counter:updates)` and `$(counter:lastAmount)` in button text. Replace `counter` with your connection label.
+
+## Discovered sources
+
+Set **Manual source count** to 0 for automatic discovery. Companion remembers the last inventory for the configured URL and restores those controls while reconnecting. Reopen settings to see **Last detected device**. A new URL waits for its own report.
+
+For offline programming, set a count from 1 to 1024. This fixes the source IDs to 1 through that count. Discovered names still appear for matching IDs. Return to 0 to follow the device's full list.
+
+A server can announce a complete list of sources with a message such as `{"model":"Router Mini","sources":[{"id":2,"label":"Camera"},{"id":7,"label":"Replay"}]}`. Each source gets a preset. The **Select source** action changes the local selection, and **Source selected** highlights the corresponding button. This example does not send routing commands.
+
+Use `$(counter:selectedSource)` for the selected name and `$(counter:source_7)` for the current label of source 7. The server can rename sources by sending the updated list with the same numeric IDs. IDs must be unique integers from 1 to 65535. Send `{"model":"Router Mini","sources":[]}` to remove the source controls.

@@ -1,0 +1,22 @@
+name: Node CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26.x
+      - run: npm install --global corepack && corepack enable
+      - run: yarn install --immutable
+      - run: yarn check
+      - run: yarn package

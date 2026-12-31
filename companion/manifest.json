@@ -1,0 +1,23 @@
+{
+	"$schema": "../node_modules/@companion-module/base/assets/manifest.schema.json",
+	"type": "connection",
+	"id": "template-effect",
+	"name": "Effect Counter",
+	"shortname": "Counter",
+	"description": "An example counter built with Effect for Companion.",
+	"version": "0.0.0",
+	"license": "MIT",
+	"repository": "git+https://github.com/bitfocus/companion-module-template-effect.git",
+	"bugs": "https://github.com/bitfocus/companion-module-template-effect/issues",
+	"maintainers": [],
+	"runtime": {
+		"type": "node26",
+		"api": "nodejs-ipc",
+		"apiVersion": "0.0.0",
+		"entrypoint": "../dist/module-api/entrypoint.js"
+	},
+	"legacyIds": [],
+	"manufacturer": "Example",
+	"products": ["Effect Counter"],
+	"keywords": ["counter", "effect"]
+}

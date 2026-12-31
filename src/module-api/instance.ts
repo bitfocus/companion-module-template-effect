@@ -1,0 +1,77 @@
+import { Socket } from 'effect/socket'
+import { InstanceBase, type InstanceBaseOptions, type JsonObject } from '@companion-module/base'
+import { Effect, Layer, ManagedRuntime, type Scope, SubscriptionRef } from 'effect'
+import type { DomainRegistry } from './domain-registry.ts'
+import { configFields, type Form } from './fields.ts'
+import type { ModuleStatus } from './module-status.ts'
+import { ModuleApi, type Run } from './module-api.ts'
+import { currentConfig, generateConfig, makeSettingsState, type ConfigEffect } from './settings.ts'
+import { ModuleBase, type Make } from './module-base.ts'
+import { toUpgradeScript, type Upgrade } from './upgrades.ts'
+
+type Runtime = DomainRegistry | ModuleApi | ModuleStatus | Scope.Scope | Socket.WebSocketConstructor
+type Definition<S extends Form, R> = {
+	readonly config: ConfigEffect<S>
+	readonly make: Make<S['Type'], R>
+	readonly upgrades?: readonly Upgrade[]
+	readonly options?: Partial<InstanceBaseOptions>
+}
+
+export const Module = {
+	currentConfig,
+	define<S extends Form, R extends Runtime>(spec: Definition<S, R>): Definition<S, R> {
+		return spec
+	},
+}
+
+export function toCompanion<S extends Form>(spec: Definition<S, Runtime>) {
+	class Instance extends InstanceBase {
+		constructor(internal: unknown) {
+			super(internal)
+			Object.assign(this.instanceOptions, spec.options)
+		}
+		readonly #settings = Effect.runSync(makeSettingsState<S['Type']>())
+		readonly #run: Run = (program, signal) =>
+			this.#runtime.runPromise(signal?.aborted ? Effect.interrupt : Effect.scoped(program), { signal })
+		readonly #api = ModuleApi.layer(this, this.#run)
+		readonly #runtime: ManagedRuntime.ManagedRuntime<ModuleApi | ModuleStatus | ModuleBase, never> =
+			ManagedRuntime.make(
+				ModuleBase.layer(spec.config, spec.make, this.#settings).pipe(
+					Layer.provide(Socket.layerWebSocketConstructorGlobal),
+					Layer.provideMerge(this.#api),
+				),
+			)
+
+		override handleHttpRequest: InstanceBase['handleHttpRequest']
+		override handleStartStopRecordActions: InstanceBase['handleStartStopRecordActions']
+
+		init(config: JsonObject, first = false, secrets?: JsonObject) {
+			return this.#runtime.runPromise(
+				ModuleBase.use(({ http, recording, configure }) => {
+					this.handleHttpRequest = http && ((request) => this.#run(Effect.suspend(() => http(request))))
+					this.handleStartStopRecordActions =
+						recording &&
+						((active) => {
+							this.#runtime.runFork(Effect.scoped(Effect.suspend(() => recording(active))))
+						})
+					return configure({ ...config, ...secrets }, first)
+				}),
+			)
+		}
+		configUpdated(config: JsonObject, secrets?: JsonObject) {
+			return this.#runtime.runPromise(ModuleBase.use((base) => base.configure({ ...config, ...secrets })))
+		}
+		getConfigFields() {
+			return SubscriptionRef.get(this.#settings).pipe(
+				Effect.flatMap(({ lastValid }) => generateConfig(spec.config, lastValid)),
+				Effect.map(configFields),
+				Effect.provide(this.#api),
+				Effect.runSync,
+			)
+		}
+		destroy() {
+			return this.#runtime.dispose()
+		}
+	}
+	return { Instance, UpgradeScripts: (spec.upgrades ?? []).map(toUpgradeScript) }
+}

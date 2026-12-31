@@ -1,0 +1,768 @@
+import type { ActionDefinitions, FeedbackDefinitions, PresetDefinitions } from '../src/module-api/index.ts'
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { Deferred, Duration, Effect, Fiber, Layer, Option, Schema, Stream, SubscriptionRef } from 'effect'
+import { TestClock } from 'effect/testing'
+import { Socket } from 'effect/socket'
+import { BaseConfig } from '../src/config.ts'
+import definition from '../src/main.ts'
+import { ModuleBase } from '../src/module-api/module-base.ts'
+import { Domain, Connection, ConnectionError, ModuleStatus, Status, type Session } from '../src/module-api/index.ts'
+import { supervise } from '../src/module-api/connection.ts'
+import { testApi, withDomains } from './api.ts'
+
+function runtime(statuses: Status[]) {
+	return Layer.mergeAll(
+		TestClock.layer(),
+		Socket.layerWebSocketConstructorGlobal,
+		testApi({}, { updateStatus: (status) => statuses.push(status) }),
+	)
+}
+
+await test('a transient close releases resources before backing off, then a permanent error ends retries', async () => {
+	const statuses: Status[] = []
+	const events: string[] = []
+	const session: Session = {
+		key: 'test',
+		open: Effect.gen(function* () {
+			events.push('open')
+			yield* Effect.addFinalizer(() =>
+				Effect.sync(() => {
+					events.push('close')
+				}),
+			)
+			if (events.length === 3) {
+				return yield* new ConnectionError({ kind: 'authentication', message: 'Access denied' })
+			}
+			return { listen: Effect.void }
+		}),
+	}
+	const program = Effect.gen(function* () {
+		const fiber = yield* Effect.forkChild(supervise(session), { startImmediately: true })
+		yield* TestClock.adjust(Duration.millis(380))
+		assert.deepEqual(events, ['open', 'close'])
+		yield* TestClock.adjust(Duration.seconds(1))
+		yield* Fiber.join(fiber)
+		yield* TestClock.adjust(Duration.minutes(2))
+		assert.deepEqual(events, ['open', 'close', 'open', 'close'])
+		assert.deepEqual(statuses, [
+			Status.Connecting,
+			Status.Ok,
+			Status.ConnectionFailure,
+			Status.Connecting,
+			Status.AuthenticationFailure,
+		])
+	})
+	await Effect.runPromise(program.pipe(Effect.provide(runtime(statuses))))
+})
+
+await test('a stalled open times out, switching cancels retry, and scope closure interrupts listening', async () => {
+	const statuses: Status[] = []
+	const events: string[] = []
+	const stalled: Session = {
+		key: 'one',
+		open: Effect.never.pipe(
+			Effect.onInterrupt(() =>
+				Effect.sync(() => {
+					events.push('aborted')
+				}),
+			),
+		),
+	}
+	const healthy: Session = {
+		key: 'two',
+		open: Effect.acquireRelease(
+			Effect.sync(() => {
+				events.push('connected')
+				return { listen: Effect.never }
+			}),
+			() =>
+				Effect.sync(() => {
+					events.push('closed')
+				}),
+		),
+	}
+	const program = Effect.gen(function* () {
+		const connection = yield* Connection.make()
+		yield* connection.replace(Option.some(stalled), Effect.void)
+		yield* TestClock.adjust(Duration.seconds(10))
+		assert.deepEqual(events, ['aborted'])
+		assert.equal(statuses.at(-1), Status.ConnectionFailure)
+		yield* connection.replace(Option.some(healthy), Effect.void)
+		yield* TestClock.adjust(Duration.minutes(1))
+		yield* connection.replace(Option.some(healthy), Effect.void)
+		assert.deepEqual(events, ['aborted', 'connected'])
+		assert.equal(statuses.at(-1), Status.Ok)
+	})
+	await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(runtime(statuses))))
+	assert.deepEqual(events, ['aborted', 'connected', 'closed'])
+})
+
+class FakeSocket extends EventTarget {
+	readonly readyState = 0
+	closed = false
+	close() {
+		this.closed = true
+	}
+	send() {}
+	receive(data: string) {
+		this.dispatchEvent(Object.assign(new Event('message'), { data }))
+	}
+}
+
+await test('WebSocket waits for open, validates packets, reconnects and stops on invalid config or shutdown', async () => {
+	const sockets: FakeSocket[] = []
+	const statuses: Status[] = []
+	const values: Record<string, unknown> = {}
+	let actions: ActionDefinitions = {}
+	const activity = () => actions.clearActivity
+	let publications = 0
+	const api = testApi(
+		{
+			setVariableValues: (next) =>
+				Effect.sync(() => {
+					Object.assign(values, next)
+					publications++
+				}),
+			setActionDefinitions: (next) =>
+				Effect.sync(() => {
+					actions = next
+				}),
+			setFeedbackDefinitions: () => Effect.void,
+			setVariableDefinitions: () => Effect.void,
+			setPresetDefinitions: () => Effect.void,
+		},
+		{ updateStatus: (status) => statuses.push(status) },
+	)
+	const socket = Layer.succeed(Socket.WebSocketConstructor, () => {
+		const client = new FakeSocket()
+		sockets.push(client)
+		return client
+	})
+	const live = ModuleBase.layer(BaseConfig, definition.make).pipe(Layer.provideMerge(Layer.merge(api, socket)))
+	const config = { url: 'ws://localhost:8080' }
+	const program = Effect.gen(function* () {
+		const { configure } = yield* ModuleBase
+		yield* configure(config)
+		yield* TestClock.adjust(Duration.millis(1))
+		assert.equal(statuses.at(-1), Status.Connecting)
+		assert.equal(activity(), undefined)
+		sockets[0].dispatchEvent(new Event('open'))
+		yield* TestClock.adjust(Duration.millis(1))
+		assert.equal(statuses.at(-1), Status.Ok)
+		for (const message of ['{', '{}', '{"amount":0}', '{"amount":4}']) {
+			sockets[0].receive(message)
+		}
+		yield* TestClock.adjust(Duration.millis(1))
+		assert.equal(publications, 4)
+		assert.deepEqual(values, { count: 4, target: 10, updates: 1, lastAmount: 4 })
+		yield* configure({ ...config, target: 6 })
+		assert.equal(sockets.length, 1)
+		const old = activity()
+		assert.ok(old)
+		assert.equal(values.updates, 1)
+		sockets[0].dispatchEvent(Object.assign(new Event('close'), { code: 1006 }))
+		yield* TestClock.adjust(Duration.seconds(1))
+		assert.equal(sockets.length, 2)
+		assert.ok(sockets[0].closed)
+		assert.equal(activity(), undefined)
+		assert.ok(actions.add)
+		assert.equal(values.updates, undefined)
+		assert.equal(values.lastAmount, undefined)
+		sockets[1].dispatchEvent(new Event('open'))
+		yield* TestClock.adjust(Duration.millis(1))
+		assert.ok(activity())
+		assert.equal(values.updates, 0)
+		assert.equal(values.lastAmount, 0)
+		sockets[0].receive('{"amount":10}')
+		sockets[1].receive('{"amount":3}')
+		yield* TestClock.adjust(Duration.millis(1))
+		yield* old.callback({
+			actionId: 'clearActivity',
+			options: {},
+			id: 'old',
+			controlId: 'button',
+			surfaceId: undefined,
+		})
+		assert.deepEqual(values, { count: 7, target: 6, updates: 1, lastAmount: 3 })
+		yield* configure({ url: 'https://invalid' })
+		assert.ok(sockets[1].closed)
+		assert.equal(activity(), undefined)
+		assert.equal(values.updates, undefined)
+		yield* TestClock.adjust(Duration.minutes(1))
+		assert.equal(sockets.length, 2)
+		assert.equal(statuses.at(-1), Status.BadConfig)
+		yield* configure(config)
+		yield* TestClock.adjust(Duration.millis(1))
+		assert.equal(sockets.length, 3)
+		assert.equal(statuses.at(-1), Status.Connecting)
+	})
+	await Effect.runPromise(
+		program.pipe(Effect.scoped, Effect.provide(live.pipe(Layer.provideMerge(TestClock.layer())))),
+	)
+	assert.ok(sockets[2].closed)
+})
+
+await test('discovery updates only the affected definitions and keeps source IDs, state and subscribers', async () => {
+	const sockets: FakeSocket[] = []
+	const transport = Layer.succeed(Socket.WebSocketConstructor, () => {
+		const socket = new FakeSocket()
+		sockets.push(socket)
+		return socket
+	})
+	let actions: ActionDefinitions = {}
+	let feedbacks: FeedbackDefinitions = {}
+	let variables: string[] = []
+	let presets: PresetDefinitions = {}
+	let rebuilds = 0
+	let shapes = 0
+	const patches: unknown[] = []
+	const values: Record<string, unknown> = {}
+	const saves: unknown[] = []
+	const api = testApi(
+		{
+			setActionDefinitions: (next) =>
+				Effect.sync(() => {
+					actions = next
+					rebuilds++
+				}),
+			setFeedbackDefinitions: (next) =>
+				Effect.sync(() => {
+					feedbacks = next
+				}),
+			setPresetDefinitions: (_, next) =>
+				Effect.sync(() => {
+					presets = next
+				}),
+		},
+		{
+			setVariableDefinitions(next) {
+				variables = Object.keys(next)
+				shapes++
+			},
+			setVariableValues(next) {
+				patches.push(next)
+				Object.assign(values, next)
+			},
+			saveConfig(config, secrets?: unknown) {
+				assert.equal(secrets, undefined)
+				saves.push(config)
+			},
+		},
+	)
+	const live = ModuleBase.layer(BaseConfig, definition.make).pipe(Layer.provideMerge(Layer.merge(api, transport)))
+	const tick = TestClock.adjust(Duration.millis(1))
+	const program = Effect.gen(function* () {
+		const { configure } = yield* ModuleBase
+		yield* configure({ url: 'ws://one' })
+		yield* tick
+		const socket = sockets[0]
+		socket.dispatchEvent(new Event('open'))
+		yield* tick
+		const action = () => actions.selectSource
+		const choices = () => {
+			const select = action()
+			assert.ok(select && select.options[0].type === 'dropdown')
+			return select.options[0].choices
+		}
+		assert.ok(actions.add)
+		assert.equal(action(), undefined)
+		const snapshot = '{"model":"Switcher","sources":[{"id":2,"label":"Camera"},{"id":7,"label":"Replay"}]}'
+		socket.receive(snapshot)
+		yield* tick
+		assert.deepEqual(choices(), [
+			{ id: 2, label: 'Camera' },
+			{ id: 7, label: 'Replay' },
+		])
+		assert.ok(feedbacks.sourceSelected)
+		assert.ok(variables.includes('source_7'))
+		assert.ok(presets.select_7)
+		const select = action()
+		assert.ok(select)
+		const press = (source: number) => ({
+			id: 'action',
+			controlId: 'button',
+			actionId: 'selectSource',
+			surfaceId: undefined,
+			options: { source },
+		})
+		yield* select.callback(press(7))
+		assert.equal(values.selectedSource, 'Replay')
+		assert.equal(shapes, 3)
+		assert.equal(rebuilds, 3)
+		socket.receive(snapshot)
+		socket.receive('{"sources":[{"id":7,"label":"A"},{"id":7,"label":"B"}]}')
+		socket.receive('{"amount":3}')
+		yield* tick
+		assert.equal(values.count, 3)
+		assert.equal(values.updates, 1)
+		assert.deepEqual(saves, [
+			{
+				target: 10,
+				url: 'ws://one',
+				sourceCount: 0,
+				detected: { url: 'ws://one', device: { model: 'Switcher', sources: choices() } },
+			},
+		])
+		assert.equal(rebuilds, 3)
+		socket.receive(snapshot.replace('Replay', 'Graphics'))
+		yield* tick
+		assert.equal(choices()[1].label, 'Graphics')
+		assert.equal(values.selectedSource, 'Graphics')
+		assert.equal(values.source_7, 'Graphics')
+		assert.deepEqual(patches.at(-1), { source_7: 'Graphics', selectedSource: 'Graphics' })
+		assert.equal(shapes, 3)
+		assert.equal(rebuilds, 4)
+		assert.equal(sockets.length, 1)
+		assert.equal(saves.length, 2)
+		// An editor opened before discovery has no stored data.
+		yield* configure({ url: 'ws://one', sourceCount: 2, target: 8 })
+		yield* tick
+		assert.deepEqual(choices(), [
+			{ id: 1, label: 'Source 1' },
+			{ id: 2, label: 'Camera' },
+		])
+		socket.receive(snapshot)
+		yield* tick
+		assert.equal(saves.length, 3)
+		assert.partialDeepStrictEqual(saves[2], { sourceCount: 2, target: 8 })
+		assert.equal(choices()[0].id, 1)
+		yield* configure({ url: 'ws://one', target: 8, detected: { url: 'ws://one', device: { sources: [] } } })
+		yield* tick
+		assert.equal(choices()[1].label, 'Replay')
+		assert.equal(sockets.length, 1)
+		socket.receive('{"sources":[{"id":2,"label":"Camera"}]}')
+		yield* tick
+		assert.equal(variables.includes('source_7'), false)
+		assert.equal(values.selectedSource, '')
+		assert.equal(presets.select_7, undefined)
+		const updated = action()
+		assert.ok(updated)
+		yield* updated.callback(press(7))
+		yield* select.callback(press(7))
+		assert.equal(values.selectedSource, '')
+		yield* configure({ url: 'ws://two' })
+		yield* tick
+		assert.equal(sockets.length, 2)
+		socket.receive(snapshot)
+		yield* tick
+		assert.equal(saves.length, 4)
+		assert.equal(action(), undefined)
+		assert.equal(feedbacks.sourceSelected, undefined)
+		assert.equal(presets.select_2, undefined)
+		assert.ok(actions.add)
+		assert.equal(actions.clearActivity, undefined)
+		assert.equal(values.count, 3)
+	})
+	await Effect.runPromise(
+		program.pipe(Effect.scoped, Effect.provide(live.pipe(Layer.provideMerge(TestClock.layer())))),
+	)
+})
+
+await test('a discovery-only module can wait for its first inventory and retire all its controls', async () => {
+	const inventory = await Effect.runPromise(SubscriptionRef.make<readonly string[]>([]))
+	const levels = await Effect.runPromise(SubscriptionRef.make(7))
+	const closed: string[] = []
+	const applied: string[] = []
+	const published: string[][] = []
+	const device = Domain.dynamic(SubscriptionRef.changes(inventory), (names) =>
+		names.map((name) =>
+			Domain.define({
+				name,
+				variables: Schema.Struct({}),
+				actions: { [name]: { name, options: Schema.Struct({}) } },
+				feedbacks: {},
+				handlers: () =>
+					Effect.succeed({
+						actions: { [name]: () => Effect.void },
+						feedbacks: {},
+						reactions: [
+							SubscriptionRef.changes(levels).pipe(
+								Stream.runForEach((level) =>
+									Effect.sync(() => {
+										applied.push(`${name}=${level}`)
+									}),
+								),
+								Effect.ensuring(
+									Effect.sync(() => {
+										closed.push(name)
+									}),
+								),
+							),
+						],
+					}),
+			}),
+		),
+	)
+	const api = testApi({
+		setActionDefinitions: (actions) =>
+			Effect.sync(() => {
+				published.push(Object.keys(actions))
+			}),
+		setVariableDefinitions: () => Effect.void,
+		setFeedbackDefinitions: () => Effect.void,
+		setPresetDefinitions: () => Effect.void,
+	})
+	const program = Effect.gen(function* () {
+		yield* Domain.mount([device])
+		yield* TestClock.adjust(Duration.millis(1))
+		assert.deepEqual(published, [])
+		yield* SubscriptionRef.set(inventory, ['one', 'two'])
+		yield* TestClock.adjust(Duration.millis(1))
+		assert.deepEqual(applied, ['one=7', 'two=7'])
+		yield* SubscriptionRef.set(inventory, ['three'])
+		yield* TestClock.adjust(Duration.millis(1))
+		assert.deepEqual(closed.toSorted(), ['one', 'two'])
+		yield* SubscriptionRef.set(levels, 8)
+		yield* TestClock.adjust(Duration.millis(1))
+		yield* SubscriptionRef.set(inventory, [])
+		yield* TestClock.adjust(Duration.millis(1))
+		yield* SubscriptionRef.set(levels, 9)
+		yield* TestClock.adjust(Duration.millis(1))
+		assert.deepEqual(applied, ['one=7', 'two=7', 'three=7', 'three=8'])
+		yield* SubscriptionRef.set(inventory, ['four'])
+		yield* TestClock.adjust(Duration.millis(1))
+	})
+	await Effect.runPromise(
+		program.pipe(withDomains, Effect.scoped, Effect.provide(Layer.merge(api, TestClock.layer()))),
+	)
+	await Effect.runPromise(SubscriptionRef.set(inventory, ['afterShutdown']))
+	assert.deepEqual(closed.toSorted(), ['four', 'one', 'three', 'two'])
+	assert.deepEqual(published, [['one', 'two'], ['three'], [], ['four']])
+})
+
+await test('cached controls are ready before the socket opens and discovery can retire them', async () => {
+	const socket = new FakeSocket()
+	const transport = Layer.succeed(Socket.WebSocketConstructor, () => socket)
+	let actions: ActionDefinitions = {}
+	const saves: unknown[] = []
+	const api = testApi(
+		{
+			setActionDefinitions: (next) =>
+				Effect.sync(() => {
+					actions = next
+				}),
+			setVariableDefinitions: () => Effect.void,
+			setVariableValues: () => Effect.void,
+			setFeedbackDefinitions: () => Effect.void,
+			setPresetDefinitions: () => Effect.void,
+		},
+		{ saveConfig: (config) => saves.push(config) },
+	)
+	const url = 'ws://router'
+	const device = { model: 'Mini', sources: [{ id: 9, label: 'Preview' }] }
+	const tick = TestClock.adjust(Duration.millis(1))
+	const program = Effect.gen(function* () {
+		const { configure } = yield* ModuleBase
+		yield* configure({ url, detected: { url, device } })
+		yield* tick
+		const option = actions.selectSource && actions.selectSource.options[0]
+		assert.ok(option && option.type === 'dropdown')
+		assert.deepEqual(option.choices, device.sources)
+		socket.dispatchEvent(new Event('open'))
+		yield* tick
+		socket.receive('{"model":"Mini","sources":[{"id":9,"label":"Preview"}]}')
+		yield* tick
+		assert.deepEqual(saves, [])
+		socket.receive('{"model":"Mini","sources":[]}')
+		yield* tick
+		assert.equal(actions.selectSource, undefined)
+		assert.equal(saves.length, 1)
+		yield* configure({ sourceCount: 2 })
+		yield* tick
+		assert.ok(socket.closed)
+		assert.ok(actions.selectSource)
+	})
+	const live = ModuleBase.layer(BaseConfig, definition.make).pipe(Layer.provideMerge(Layer.merge(api, transport)))
+	await Effect.runPromise(program.pipe(Effect.provide(live.pipe(Layer.provideMerge(TestClock.layer())))))
+})
+
+await test(
+	'a burst larger than the feed buffer reaches both domains without rebuilding definitions',
+	{ timeout: Duration.toMillis(Duration.seconds(5)) },
+	async () => {
+		const drained = await Effect.runPromise(Deferred.make<void>())
+		const socket = new FakeSocket()
+		const transport = Layer.succeed(Socket.WebSocketConstructor, () => socket)
+		const values: Record<string, unknown> = {}
+		let definitions = 0
+		let saves = 0
+		let publications = 0
+		const register = () =>
+			Effect.sync(() => {
+				definitions++
+			})
+		const api = testApi(
+			{
+				setActionDefinitions: register,
+				setFeedbackDefinitions: register,
+				setVariableDefinitions: register,
+				setPresetDefinitions: register,
+				setVariableValues: (next) =>
+					Effect.gen(function* () {
+						publications++
+						Object.assign(values, next)
+						if (values.count === 1026 && values.updates === 1025) {
+							yield* Deferred.succeed(drained, undefined)
+						}
+					}),
+			},
+			{
+				saveConfig() {
+					saves++
+				},
+			},
+		)
+		const live = ModuleBase.layer(BaseConfig, definition.make).pipe(Layer.provideMerge(Layer.merge(api, transport)))
+		const tick = TestClock.adjust(Duration.millis(1))
+		const program = Effect.gen(function* () {
+			const { configure } = yield* ModuleBase
+			yield* configure({ url: 'ws://device' })
+			yield* tick
+			socket.dispatchEvent(new Event('open'))
+			yield* tick
+			const before = publications
+			const registered = definitions
+			for (let i = 0; i < 1024; i++) {
+				socket.receive('{"amount":1}')
+			}
+			socket.receive('{"amount":2}')
+			yield* Deferred.await(drained)
+			assert.deepEqual(values, { count: 1026, updates: 1025, lastAmount: 2, target: 10 })
+			assert.equal(definitions, registered)
+			assert.equal(publications - before, 2050)
+			assert.equal(saves, 0)
+		})
+		await Effect.runPromise(program.pipe(Effect.provide(live.pipe(Layer.provideMerge(TestClock.layer())))))
+	},
+)
+
+await test('supervisors report independently and recover to the outstanding discovery warning', async () => {
+	const statuses: Status[] = []
+	const program = Effect.gen(function* () {
+		const status = yield* ModuleStatus
+		const primary = yield* Connection.make()
+		const backup = yield* Connection.make()
+		const healthy = Option.some({ key: 'live', open: Effect.succeed({ listen: Effect.never }) })
+		const failed = Option.some({
+			key: 'denied',
+			open: Effect.fail(new ConnectionError({ kind: 'authentication', message: 'Denied' })),
+		})
+		yield* status.set('discovery', Status.UnknownWarning, 'Waiting for inventory')
+		yield* primary.replace(failed)
+		yield* TestClock.adjust(Duration.millis(1))
+		assert.equal(statuses.at(-1), Status.AuthenticationFailure)
+		yield* backup.replace(healthy)
+		yield* TestClock.adjust(Duration.millis(1))
+		assert.equal(statuses.at(-1), Status.AuthenticationFailure)
+		yield* primary.replace(healthy)
+		yield* TestClock.adjust(Duration.millis(1))
+		assert.equal(statuses.at(-1), Status.UnknownWarning)
+		yield* status.clear('discovery')
+		assert.equal(statuses.at(-1), Status.Ok)
+		yield* backup.stop
+		assert.deepEqual(statuses, [
+			Status.UnknownWarning,
+			Status.Connecting,
+			Status.AuthenticationFailure,
+			Status.Connecting,
+			Status.UnknownWarning,
+			Status.Ok,
+		])
+	})
+	await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(runtime(statuses))))
+})
+
+await test('session setup runs before listening and releases resources before each retry', async () => {
+	const statuses: Status[] = []
+	const events: string[] = []
+	const program = Effect.gen(function* () {
+		const session = Option.some({
+			key: 'test',
+			open: Effect.acquireRelease(
+				Effect.sync(() => {
+					events.push('open')
+					return {
+						listen: Effect.sync(() => {
+							events.push('listen')
+						}).pipe(Effect.andThen(Effect.never)),
+					}
+				}),
+				() =>
+					Effect.sync(() => {
+						events.push('close')
+					}),
+			),
+		})
+		const connection = yield* Connection.make({
+			whileConnected: Effect.gen(function* () {
+				events.push('mount')
+				yield* Effect.addFinalizer(() =>
+					Effect.sync(() => {
+						events.push('release')
+					}),
+				)
+				if (events.length === 2) {
+					return yield* new ConnectionError({ kind: 'transient', message: 'Not ready' })
+				}
+			}),
+		})
+		yield* connection.replace(session)
+		yield* TestClock.adjust(Duration.millis(1))
+		assert.deepEqual(events, ['open', 'mount', 'release', 'close'])
+		assert.deepEqual(statuses, [Status.Connecting, Status.ConnectionFailure])
+		yield* TestClock.adjust(Duration.seconds(1))
+		yield* connection.replace(session)
+		assert.deepEqual(events, ['open', 'mount', 'release', 'close', 'open', 'mount', 'listen'])
+		assert.equal(statuses.at(-1), Status.Ok)
+		yield* connection.stop
+		assert.deepEqual(events.slice(-2), ['release', 'close'])
+	})
+	await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(runtime(statuses))))
+})
+
+await test('a session can mount only dynamic controls and disconnect cancels actions and discovery', async () => {
+	let actions: ActionDefinitions = {}
+	const published: string[][] = []
+	const api = testApi({
+		setActionDefinitions: (next) =>
+			Effect.sync(() => {
+				actions = next
+				published.push(Object.keys(next))
+			}),
+		setFeedbackDefinitions: () => Effect.void,
+		setVariableDefinitions: () => Effect.void,
+		setPresetDefinitions: () => Effect.void,
+	})
+	const program = Effect.gen(function* () {
+		const started = yield* Deferred.make<void>()
+		const inventory = yield* SubscriptionRef.make('input')
+		let cancelled = 0
+		const device = Domain.dynamic(SubscriptionRef.changes(inventory), (name) =>
+			Domain.define({
+				name,
+				variables: Schema.Struct({}),
+				actions: { [name]: { name, options: Schema.Struct({}) } },
+				feedbacks: {},
+				handlers: () =>
+					Effect.succeed({
+						actions: {
+							[name]: () =>
+								Deferred.succeed(started, undefined).pipe(
+									Effect.andThen(Effect.never),
+									Effect.onInterrupt(() =>
+										Effect.sync(() => {
+											cancelled++
+										}),
+									),
+								),
+						},
+						feedbacks: {},
+					}),
+			}),
+		)
+		const connection = yield* Connection.make({ whileConnected: Domain.mount([device]) })
+		const session = Option.some({ key: 'device', open: Effect.succeed({ listen: Effect.never }) })
+		const tick = TestClock.adjust(Duration.millis(1))
+		yield* connection.replace(session)
+		yield* tick
+		const input = actions.input
+		assert.ok(input)
+		const event = { actionId: 'input', options: {}, id: 'a', controlId: 'b', surfaceId: undefined }
+		const pending = yield* Effect.forkChild(input.callback(event))
+		yield* Deferred.await(started)
+		yield* connection.stop
+		yield* Fiber.await(pending)
+		assert.equal(cancelled, 1)
+		yield* input.callback(event)
+		yield* SubscriptionRef.set(inventory, 'output')
+		yield* tick
+		assert.deepEqual(published, [['input'], []])
+		yield* connection.replace(session)
+		yield* tick
+		yield* SubscriptionRef.set(inventory, 'next')
+		yield* tick
+		assert.deepEqual(published, [['input'], [], ['output'], ['next']])
+	})
+	await Effect.runPromise(
+		program.pipe(
+			withDomains,
+			Effect.scoped,
+			Effect.provide(Layer.mergeAll(api, TestClock.layer(), Socket.layerWebSocketConstructorGlobal)),
+		),
+	)
+})
+
+await test('slow discovery leaves other domains free to publish and merges with their latest snapshot', async () => {
+	const published: string[][] = []
+	const api = testApi({
+		setActionDefinitions: (actions) =>
+			Effect.sync(() => {
+				published.push(Object.keys(actions).toSorted())
+			}),
+		setFeedbackDefinitions: () => Effect.void,
+		setPresetDefinitions: () => Effect.void,
+		setVariableDefinitions: () => Effect.void,
+	})
+	const control = (name: string) =>
+		Domain.define({
+			name,
+			variables: Schema.Struct({}),
+			actions: { [name]: { name, options: Schema.Struct({}) } },
+			feedbacks: {},
+			handlers: () => Effect.succeed({ actions: { [name]: () => Effect.void }, feedbacks: {} }),
+		})
+	const program = Effect.gen(function* () {
+		const ready = yield* Deferred.make<void>()
+		const inventory = yield* SubscriptionRef.make('a')
+		const slow = Domain.dynamic(Stream.make('slow'), (name) =>
+			Deferred.await(ready).pipe(Effect.andThen(control(name))),
+		)
+		const fast = Domain.dynamic(SubscriptionRef.changes(inventory), control)
+		yield* Domain.mount([slow, fast])
+		const tick = TestClock.adjust(Duration.millis(1))
+		yield* tick
+		yield* SubscriptionRef.set(inventory, 'b')
+		yield* tick
+		assert.deepEqual(published, [['a'], ['b']])
+		yield* Deferred.succeed(ready, undefined)
+		yield* tick
+		assert.deepEqual(published.at(-1), ['b', 'slow'])
+	})
+	await Effect.runPromise(
+		program.pipe(withDomains, Effect.scoped, Effect.provide(Layer.merge(api, TestClock.layer()))),
+	)
+})
+
+await test('a stable session reconnects immediately and resets the retry delay', async () => {
+	const statuses: Status[] = []
+	let opens = 0
+	const session: Session = {
+		key: 'stable',
+		open: Effect.sync(() => {
+			opens++
+			if (opens === 2) {
+				return { listen: Effect.sleep(Duration.seconds(30)) }
+			}
+			return { listen: opens < 4 ? Effect.void : Effect.never }
+		}),
+	}
+	const program = Effect.gen(function* () {
+		const connection = yield* Connection.make()
+		yield* connection.replace(Option.some(session))
+		yield* TestClock.adjust(Duration.seconds(30))
+		assert.equal(opens, 2)
+		yield* TestClock.adjust(Duration.millis(650))
+		assert.equal(opens, 3)
+		assert.deepEqual(statuses.slice(-4), [
+			Status.Disconnected,
+			Status.Connecting,
+			Status.Ok,
+			Status.ConnectionFailure,
+		])
+		yield* TestClock.adjust(Duration.millis(600))
+		assert.equal(opens, 4)
+		assert.equal(statuses.at(-1), Status.Ok)
+	})
+	await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(runtime(statuses))))
+})

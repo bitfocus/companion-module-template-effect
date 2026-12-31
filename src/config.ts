@@ -1,4 +1,4 @@
-import { Effect, Option, Schema } from 'effect'
+import { Effect, Option, Schema, SchemaTransformation } from 'effect'
 import { Field, Module } from './module-api/index.ts'
 
 export const amountRange = { min: 1, max: 9999 }
@@ -21,8 +21,28 @@ export const Discovery = Schema.Struct({
 	),
 })
 
+const webSocketAddress = Schema.String.check(
+	Schema.makeFilter((value) => {
+		const url = URL.parse(value)
+		return (
+			(url && ['ws:', 'wss:'].includes(url.protocol) && !value.includes('#') && !url.username && !url.password) ||
+			'Expected a ws:// or wss:// address without credentials or a fragment'
+		)
+	}),
+)
+
+const optionalWebSocket = Field.text({ label: 'Counter WebSocket URL (leave blank for local use)' }).pipe(
+	Schema.decodeTo(
+		Schema.Option(webSocketAddress),
+		SchemaTransformation.transform({
+			decode: (value) => (value === '' ? Option.none() : Option.some(value)),
+			encode: (value) => Option.getOrElse(value, () => ''),
+		}),
+	),
+)
+
 const connection = {
-	url: Field.optionalWebSocket({ label: 'Counter WebSocket URL (leave blank for local use)' }),
+	url: optionalWebSocket,
 	detected: Field.stored(Schema.Struct({ url: Schema.String, device: Discovery })),
 }
 

@@ -4,7 +4,7 @@ import type {
 	SomeCompanionActionInputField,
 	SomeCompanionFeedbackInputField,
 } from '@companion-module/base'
-import { Effect, Option, Schema, SchemaTransformation, Struct } from 'effect'
+import { Effect, Schema, Struct } from 'effect'
 
 type Kind = CompanionInputFieldBase['type']
 type Input = (SomeCompanionConfigField | SomeCompanionActionInputField | SomeCompanionFeedbackInputField) & {
@@ -37,16 +37,6 @@ function textSchema({ minLength, regex }: { minLength?: number; regex?: string }
 	const literal = /^\/(.*)\/([imsu]*)$/.exec(regex)
 	return schema.check(Schema.isPattern(literal ? new RegExp(literal[1], literal[2]) : new RegExp(regex)))
 }
-
-const address = Schema.String.check(
-	Schema.makeFilter((value) => {
-		const url = URL.parse(value)
-		return (
-			(url && ['ws:', 'wss:'].includes(url.protocol) && !value.includes('#') && !url.username && !url.password) ||
-			'Expected a ws:// or wss:// address without credentials or a fragment'
-		)
-	}),
-)
 
 // Keep the keys exhaustive over the installed SDK. The public helpers use idiomatic names.
 const editors = {
@@ -165,33 +155,29 @@ export const Field = {
 	bonjourDevice: editors['bonjour-device'],
 	/** @deprecated Companion recommends the action result flow for new modules. */
 	customVariable: editors['custom-variable'],
-	optionalWebSocket({ label, width = 12 }: Pick<Options<'textinput'>, 'label' | 'width'>) {
-		return Schema.String.pipe(
-			Schema.decodeTo(
-				Schema.Option(address),
-				SchemaTransformation.transform({
-					decode: (value) => (value === '' ? Option.none() : Option.some(value)),
-					encode: (value) => Option.getOrElse(value, () => ''),
-				}),
-			),
-			Schema.withDecodingDefaultKey(Effect.succeed('')),
-			editor((id) => ({ type: 'textinput', id, label, width, default: '' })),
-		)
-	},
 }
 
 export type Form = Schema.Codec<unknown, unknown> & { readonly fields: Schema.Struct.Fields }
 
+// Schema.decodeTo keeps the editor on the input side of the transformation.
+function fieldEditor(schema: Schema.Constraint): Editor | undefined {
+	const build = Schema.resolveAnnotationsKey(schema)?.companionEditor
+	if (build || !('from' in schema) || !Schema.isSchema(schema.from)) {
+		return build
+	}
+	return fieldEditor(schema.from)
+}
+
 function fields(schema: Form, config = false) {
 	return Struct.keys(schema.fields).flatMap((id) => {
-		const annotations = Schema.resolveAnnotationsKey(schema.fields[id])
-		if (annotations?.companionStored) {
-			if (!config || annotations.companionEditor) {
+		const field = schema.fields[id]
+		const build = fieldEditor(field)
+		if (Schema.resolveAnnotationsKey(field)?.companionStored) {
+			if (!config || build) {
 				throw new Error('Stored fields require a plain schema in the connection configuration.')
 			}
 			return []
 		}
-		const build = annotations?.companionEditor
 		if (!build) {
 			throw new Error(`Missing editor for field "${id}". Use Field or supply a companionEditor annotation.`)
 		}

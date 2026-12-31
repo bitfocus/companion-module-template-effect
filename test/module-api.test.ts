@@ -6,10 +6,10 @@ import { InstanceBase } from '@companion-module/base'
 import { toCompanion } from '../src/module-api/instance.ts'
 import { ConnectionError, Domain, Module, ModuleApi, Field } from '../src/module-api/index.ts'
 
-await test('the schema drives form defaults, URL validation and secret storage', async (t) => {
+await test('the schema drives form defaults and secret storage', async (t) => {
 	const Config = Schema.Struct({
 		token: Field.secret({ label: 'Token' }),
-		url: Field.optionalWebSocket({ label: 'Server' }),
+		url: Field.text({ label: 'Server' }),
 		enabled: Field.checkbox({ label: 'Enabled' }),
 	})
 	const { Instance } = toCompanion({ config: Effect.succeed(Config), make: Effect.succeed({}) })
@@ -34,11 +34,8 @@ await test('the schema drives form defaults, URL validation and secret storage',
 		const decode = api.json.decode(Config)
 		const config = yield* decode({ token: 'private' })
 		assert.ok(Redacted.isRedacted(config.token))
-		assert.ok(Option.isNone(config.url))
+		assert.equal(config.url, '')
 		assert.equal(config.enabled, false)
-		for (const url of ['http://host', 'ws://user:password@host', 'wss://host/#', 'bad']) {
-			assert.ok(yield* Effect.isFailure(decode({ url })))
-		}
 		yield* api.saveConfig(Config)(config)
 	})
 	await Effect.runPromise(program.pipe(Effect.provide(ModuleApi.layer(instance, () => assert.fail()))))

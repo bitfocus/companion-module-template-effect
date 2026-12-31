@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Deferred, Effect, Fiber, Layer, Option, Schema, Stream, SubscriptionRef } from 'effect'
+import { Deferred, Duration, Effect, Fiber, Layer, Option, Schema, Stream, SubscriptionRef } from 'effect'
+import { TestClock } from 'effect/testing'
 import { Device } from '../src/device.ts'
 import { companionLogger } from '../src/module-api/logger.ts'
 import { BaseConfig, ConfigValues } from '../src/config.ts'
@@ -21,7 +22,11 @@ const mountCounter = Effect.gen(function* () {
 	const { settings, accept } = yield* makeSettings(BaseConfig, yield* makeSettingsState<BaseConfig>())
 	yield* accept({})
 	const domain = yield* counter.pipe(
-		Effect.provideServiceEffect(Device, Device.make),
+		Effect.provideService(Device, {
+			receive: () => Stream.empty,
+			send: () => Effect.void,
+			session: ({ key }) => ({ key, open: Effect.succeed({ listen: Effect.never }) }),
+		}),
 		Effect.provideService(ConfigValues, settings),
 	)
 	yield* Domain.mount([Effect.succeed(domain)])
@@ -135,4 +140,29 @@ await test('unchanged settings stay silent while invalidation and recovery reach
 		])
 	})
 	await Effect.runPromise(program.pipe(Effect.provide(testApi())))
+})
+
+await test('a selection follows its own value and still hears repeated and invalid saves', async () => {
+	const program = Effect.gen(function* () {
+		const { settings, accept, notify } = yield* makeSettings(BaseConfig, yield* makeSettingsState<BaseConfig>())
+		const target = settings.select((config) => config.target)
+		assert.deepEqual(yield* target.get, Option.none())
+		const changes = yield* target.changes.pipe(
+			Stream.take(2),
+			Stream.runCollect,
+			Effect.forkChild({ startImmediately: true }),
+		)
+		const saves: Option.Option<number>[] = []
+		yield* target.onConfigure((value) => Effect.sync(() => saves.push(value)))
+		for (const config of [{ target: 3 }, { target: 3 }, { target: 3, sourceCount: 1 }, { target: 4 }]) {
+			yield* accept(config)
+			yield* notify(yield* settings.get)
+			yield* TestClock.adjust(Duration.millis(1))
+		}
+		assert.deepEqual(yield* target.get, Option.some(4))
+		yield* notify(Option.none())
+		assert.deepEqual(yield* Fiber.join(changes), [3, 4])
+		assert.deepEqual(saves, [Option.some(3), Option.some(3), Option.some(3), Option.some(4), Option.none()])
+	})
+	await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(Layer.merge(testApi(), TestClock.layer()))))
 })

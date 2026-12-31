@@ -1,18 +1,6 @@
-import {
-	Deferred,
-	Duration,
-	Effect,
-	FiberHandle,
-	Match,
-	Option,
-	Ref,
-	Schedule,
-	Schema,
-	type Scope,
-	Semaphore,
-} from 'effect'
+import { Context, Duration, Effect, FiberHandle, Match, Option, Schedule, Schema, type Scope } from 'effect'
 import { Socket } from 'effect/socket'
-import type { Settings } from './settings.ts'
+import type { Selection } from './settings.ts'
 import { ModuleStatus } from './module-status.ts'
 import { ModuleApi, Status } from './module-api.ts'
 
@@ -52,82 +40,43 @@ const socketError = (error: Socket.SocketError) => {
 	return new ConnectionError({ kind, message: error.message })
 }
 
-const openWebSocket = Effect.fn('WebSocket.open')(function* <A>(
-	url: string,
-	schema: Schema.Codec<A, unknown>,
-	onMessage: (value: A) => Effect.Effect<void, { readonly message: string }>,
-) {
-	const api = yield* ModuleApi
-	const parse = api.json.parse(schema)
-	const receive = (message: string) =>
-		parse(message).pipe(
-			Effect.flatMap(onMessage),
-			Effect.catch(() => Effect.logWarning('Ignored an invalid WebSocket message.')),
-		)
-	const socket = yield* Socket.makeWebSocket(url, { openTimeout: Duration.seconds(8) })
-	const read = yield* Socket.readerString(socket).pipe(Effect.mapError(socketError))
-	const writer = yield* socket.writer
-	return {
-		listen: read.pipe(
-			Effect.flatMap((batch) => Effect.forEach(batch, receive, { discard: true })),
-			Effect.forever,
-			Effect.mapError(socketError),
-		),
-		write: (message: string) => writer.write(message).pipe(Effect.mapError(socketError)),
-	}
-})
-
-export function webSocket<A>(
-	url: string,
-	schema: Schema.Codec<A, unknown>,
-	onMessage: (value: A) => Effect.Effect<void, { readonly message: string }>,
-): Session {
-	return { key: url, open: openWebSocket(url, schema, onMessage) }
+// Text in, text out. A transport knows nothing about the messages it carries.
+export interface Transport {
+	readonly key: string
+	readonly open: Effect.Effect<
+		{
+			readonly listen: (receive: (message: string) => Effect.Effect<void>) => Effect.Effect<void, ConnectionError>
+			readonly write: (message: string) => Effect.Effect<void, ConnectionError>
+		},
+		ConnectionError,
+		Scope.Scope | Socket.WebSocketConstructor
+	>
 }
 
-// One client per supervisor. A command belongs to the session in which it started.
-export const webSocketClient = Effect.fn('WebSocket.client')(function* <Input, Output>(options: {
-	readonly incoming: Schema.Codec<Input, unknown>
-	readonly outgoing: Schema.Codec<Output, unknown>
-	readonly receive: (event: Input, url: string) => Effect.Effect<void, { readonly message: string }>
-}) {
-	const api = yield* ModuleApi
-	const encode = api.json.stringify(options.outgoing)
-	const offline = new ConnectionError({ kind: 'transient', message: 'The device is disconnected.' })
-	type Send = (command: Output) => Effect.Effect<void, ConnectionError | Schema.SchemaError>
-	const active = yield* Ref.make(Option.none<Send>())
-	const session = (url: string): Session => ({
-		key: url,
-		open: Effect.gen(function* () {
-			const { listen, write } = yield* openWebSocket(url, options.incoming, (event) =>
-				options.receive(event, url),
-			)
-			const closed = yield* Deferred.make<never, ConnectionError>()
-			const writes = yield* Semaphore.make(1)
-			const send: Send = (command) =>
-				encode(command).pipe(
-					Effect.flatMap(write),
-					Semaphore.withPermit(writes),
-					Effect.raceFirst(Deferred.await(closed)),
-				)
-			yield* Effect.acquireRelease(Ref.set(active, Option.some(send)), () =>
-				Ref.update(
-					active,
-					Option.filter((current) => current !== send),
-				).pipe(Effect.andThen(Deferred.fail(closed, offline))),
-			)
-			return { listen }
-		}),
-	})
-	const send = Effect.fn('WebSocket.send')(function* (command: Output) {
-		const current = yield* Ref.get(active)
-		if (Option.isNone(current)) {
-			return yield* offline
+export const webSocketTransport = (url: string): Transport => ({
+	key: url,
+	open: Effect.gen(function* () {
+		const socket = yield* Socket.makeWebSocket(url, { openTimeout: Duration.seconds(8) })
+		const read = yield* Socket.readerString(socket).pipe(Effect.mapError(socketError))
+		const writer = yield* socket.writer
+		return {
+			listen: (receive) =>
+				read.pipe(
+					Effect.flatMap((batch) => Effect.forEach(batch, receive, { discard: true })),
+					Effect.forever,
+					Effect.mapError(socketError),
+				),
+			write: (message) => writer.write(message).pipe(Effect.mapError(socketError)),
 		}
-		yield* current.value(command)
-	})
-	return { session, send }
+	}),
 })
+
+// Available inside whileConnected. Requiring it keeps a domain from being mounted anywhere else.
+export class CurrentConnection extends Context.Service<CurrentConnection, { readonly key: string }>()(
+	'companion/CurrentConnection',
+) {}
+
+type WhileConnected<R> = Effect.Effect<void, ConnectionError, R | Scope.Scope | CurrentConnection>
 
 const retry = Schedule.min([Schedule.exponential(Duration.millis(500)), Schedule.spaced(Duration.seconds(24))]).pipe(
 	Schedule.jittered,
@@ -139,7 +88,7 @@ const retry = Schedule.min([Schedule.exponential(Duration.millis(500)), Schedule
 export const supervise = Effect.fn('Connection.supervise')(function* <R = never>(
 	session: Session,
 	source = Symbol('connection'),
-	whileConnected?: Effect.Effect<void, ConnectionError, R | Scope.Scope>,
+	whileConnected?: WhileConnected<R>,
 ) {
 	const status = yield* ModuleStatus
 	const attempt = Effect.gen(function* () {
@@ -152,7 +101,7 @@ export const supervise = Effect.fn('Connection.supervise')(function* <R = never>
 			}),
 		)
 		if (whileConnected) {
-			yield* whileConnected
+			yield* whileConnected.pipe(Effect.provideService(CurrentConnection, { key: session.key }))
 		}
 		yield* status.set(source, Status.Ok)
 		yield* Effect.logInfo('Connected')
@@ -198,16 +147,16 @@ export const supervise = Effect.fn('Connection.supervise')(function* <R = never>
 })
 
 const make = Effect.fn('Connection.make')(function* <R = never>(options?: {
-	readonly whileConnected?: Effect.Effect<void, ConnectionError, R | Scope.Scope>
+	readonly whileConnected?: WhileConnected<R>
 }) {
 	const source = Symbol('connection')
 	const status = yield* ModuleStatus
 	yield* Effect.addFinalizer(() => status.clear(source))
 	const handle = yield* FiberHandle.make()
 	const dependencies = yield* Effect.context<
-		ModuleApi | ModuleStatus | Socket.WebSocketConstructor | Exclude<R, Scope.Scope>
+		ModuleApi | ModuleStatus | Socket.WebSocketConstructor | Exclude<Exclude<R, CurrentConnection>, Scope.Scope>
 	>()
-	let active = Option.none<string>()
+	let active = Option.none<unknown>()
 	const interrupt = FiberHandle.clear(handle).pipe(
 		Effect.tap(() =>
 			Effect.sync(() => {
@@ -216,13 +165,14 @@ const make = Effect.fn('Connection.make')(function* <R = never>(options?: {
 		),
 	)
 	const stop = Effect.andThen(interrupt, status.clear(source))
+	// A live session is kept while its identity stays equal. The address is the default identity.
 	const replace = Effect.fn('Connection.replace')(function* (
 		next: Option.Option<Session>,
 		configure: Effect.Effect<void> = Effect.void,
+		identity: unknown = Option.getOrUndefined(next)?.key,
 	) {
-		const key = Option.map(next, (session) => session.key)
 		const reuse =
-			Option.isSome(key) && Option.contains(active, key.value) && Option.isSome(yield* FiberHandle.get(handle))
+			Option.isSome(next) && Option.contains(active, identity) && Option.isSome(yield* FiberHandle.get(handle))
 		if (!reuse) {
 			yield* interrupt
 		}
@@ -230,7 +180,7 @@ const make = Effect.fn('Connection.make')(function* <R = never>(options?: {
 		if (Option.isNone(next)) {
 			yield* status.set(source, Status.Ok)
 		} else if (!reuse) {
-			active = key
+			active = Option.some(identity)
 			const run = supervise(next.value, source, options?.whileConnected)
 			yield* FiberHandle.run(handle, run.pipe(Effect.provideContext(dependencies)))
 		}
@@ -238,15 +188,16 @@ const make = Effect.fn('Connection.make')(function* <R = never>(options?: {
 	return { stop, replace }
 })
 
-const mount = Effect.fn('Connection.mount')(function* <C, R = never>(
-	settings: Settings<C>,
+// Reconnects when the selected settings change. Select everything the session depends on.
+const mount = Effect.fn('Connection.mount')(function* <A, R = never>(
+	settings: Selection<A>,
 	options: {
-		readonly session: (config: C) => Option.Option<Session>
-		readonly whileConnected?: Effect.Effect<void, ConnectionError, R | Scope.Scope>
+		readonly session: (selected: A) => Option.Option<Session>
+		readonly whileConnected?: WhileConnected<R>
 	},
 ) {
 	const supervisor = yield* make(options)
-	const configure = (config: C) => supervisor.replace(options.session(config))
+	const configure = (selected: A) => supervisor.replace(options.session(selected), Effect.void, selected)
 	yield* settings.onConfigure(Option.match({ onNone: () => supervisor.stop, onSome: configure }))
 	const current = yield* settings.get
 	if (Option.isSome(current)) {
@@ -254,4 +205,14 @@ const mount = Effect.fn('Connection.mount')(function* <C, R = never>(
 	}
 })
 
-export const Connection = { make, mount }
+const webSocket = <R = never>(options: {
+	readonly client: { readonly session: (transport: Transport) => Session }
+	readonly url: Selection<Option.Option<string>>
+	readonly whileConnected?: WhileConnected<R>
+}) =>
+	mount(options.url, {
+		session: Option.map((url) => options.client.session(webSocketTransport(url))),
+		whileConnected: options.whileConnected,
+	})
+
+export const Connection = { make, mount, webSocket }

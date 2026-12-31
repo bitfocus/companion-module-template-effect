@@ -1,9 +1,9 @@
 import { Effect, Equal, Option, Ref, Schema, Semaphore, Stream } from 'effect'
 import { Domain, Field } from '../module-api/index.ts'
-import { Device } from '../device.ts'
+import { Device, Increment } from '../device.ts'
 import { ConfigValues, amountRange } from '../config.ts'
 
-const Increment = Schema.Struct({
+const AddOptions = Schema.Struct({
 	amount: Field.integer({ label: 'Amount', ...amountRange, default: 1 }),
 })
 
@@ -28,7 +28,7 @@ export const counter = Domain.define({
 	name: 'Counter',
 	variables: State,
 	actions: {
-		add: { name: 'Add to count', options: Increment },
+		add: { name: 'Add to count', options: AddOptions },
 		reset: { name: 'Reset count', options: Schema.Struct({}) },
 	},
 	feedbacks: {
@@ -83,21 +83,19 @@ export const counter = Domain.define({
 			yield* commit(previous, { ...previous.value, count: change(previous.value.count) })
 		}, Semaphore.withPermit(writes))
 
-		const add = ({ amount }: typeof Increment.Type) => update((count) => count + amount)
+		const add = ({ amount }: typeof AddOptions.Type) => update((count) => count + amount)
 
 		const device = yield* Device
 		return {
 			reactions: [
-				settings.changes.pipe(
-					Stream.map(({ target }) => target),
-					Stream.changes,
-					Stream.runForEach(updateTarget),
-				),
-				device.increments.pipe(
-					Stream.runForEach((increment) =>
-						add(increment).pipe(Effect.catch((error) => Effect.logWarning(error.message))),
+				settings.select(({ target }) => target).changes.pipe(Stream.runForEach(updateTarget)),
+				device
+					.receive(Increment)
+					.pipe(
+						Stream.runForEach((increment) =>
+							add(increment).pipe(Effect.catch((error) => Effect.logWarning(error.message))),
+						),
 					),
-				),
 			],
 			actions: {
 				add,

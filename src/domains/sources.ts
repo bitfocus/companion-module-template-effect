@@ -1,7 +1,7 @@
 import { Effect, Option, Record, Ref, Schema, Stream } from 'effect'
-import type { Source } from '../config.ts'
+import { ConfigValues, Discovery, sourceChoices, type Source } from '../config.ts'
 import { Device } from '../device.ts'
-import { Domain, Field } from '../module-api/index.ts'
+import { CurrentConnection, Domain, Field } from '../module-api/index.ts'
 
 // Available as soon as the device connects, even before the first inventory.
 export const discovery = Domain.define({
@@ -17,8 +17,28 @@ export const discovery = Domain.define({
 		},
 	}),
 	handlers: Effect.fn('Discovery.handlers')(function* () {
+		const settings = yield* ConfigValues
 		const device = yield* Device
-		return { actions: { requestSources: () => device.requestSources }, feedbacks: {} }
+		const { key: url } = yield* CurrentConnection
+
+		// The settings can move to another URL while a message from this session is still in flight.
+		const save = (inventory: typeof Discovery.Type) =>
+			settings.update((current) =>
+				Option.contains(current.url, url) ? { ...current, detected: { url, device: inventory } } : current,
+			)
+		return {
+			reactions: [
+				device
+					.receive(Discovery)
+					.pipe(
+						Stream.runForEach((inventory) =>
+							save(inventory).pipe(Effect.catch((error) => Effect.logWarning(error.message))),
+						),
+					),
+			],
+			actions: { requestSources: () => device.send({ command: 'requestSources' }) },
+			feedbacks: {},
+		}
 	}),
 })
 
@@ -78,9 +98,9 @@ function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<So
 }
 
 export const sources = Effect.gen(function* () {
-	const device = yield* Device
+	const settings = yield* ConfigValues
 	const selected = yield* Ref.make(Option.none<Source['id']>())
-	const inventory = device.sources.pipe(
+	const inventory = settings.select(sourceChoices).changes.pipe(
 		Stream.tap((items) =>
 			Ref.update(
 				selected,

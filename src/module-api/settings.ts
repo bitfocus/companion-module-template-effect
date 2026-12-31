@@ -29,11 +29,17 @@ export const generateConfig = <S extends Form>(config: ConfigEffect<S>, current:
 
 type Configure<C> = (config: Option.Option<C>) => Effect.Effect<void>
 
-export interface Settings<C> {
+// A read-only view of the settings, or of the part that one consumer needs.
+export interface Selection<A> {
 	// Host submissions include invalid settings and explicit retries with the same values.
-	readonly onConfigure: (listener: Configure<C>) => Effect.Effect<void, never, Scope.Scope>
-	readonly get: Effect.Effect<Option.Option<C>>
-	readonly changes: Stream.Stream<C>
+	readonly onConfigure: (listener: Configure<A>) => Effect.Effect<void, never, Scope.Scope>
+	readonly get: Effect.Effect<Option.Option<A>>
+	readonly changes: Stream.Stream<A>
+}
+
+export interface Settings<C> extends Selection<C> {
+	// Its changes skip edits that leave the selected value equal.
+	readonly select: <A>(selector: (config: C) => A) => Selection<A>
 	readonly update: (change: (current: C) => C) => Effect.Effect<void, Schema.SchemaError>
 }
 
@@ -131,7 +137,7 @@ export const makeSettings = Effect.fn('Module.settings')(function* <S extends Fo
 	const listeners = new Set<Configure<C>>()
 	const notify = (config: Option.Option<C>) =>
 		Effect.forEach(listeners, (listener) => listener(config), { discard: true })
-	const settings: Settings<C> = {
+	const current: Selection<C> = {
 		onConfigure: (listener) =>
 			Effect.acquireRelease(
 				Effect.sync(() => listeners.add(listener)),
@@ -143,6 +149,14 @@ export const makeSettings = Effect.fn('Module.settings')(function* <S extends Fo
 			Stream.filter(Option.isSome),
 			Stream.map((some) => some.value),
 		),
+	}
+	const settings: Settings<C> = {
+		...current,
+		select: (selector) => ({
+			onConfigure: (listener) => current.onConfigure((config) => listener(Option.map(config, selector))),
+			get: current.get.pipe(Effect.map(Option.map(selector))),
+			changes: current.changes.pipe(Stream.map(selector), Stream.changes),
+		}),
 		update,
 	}
 	return { settings, accept, notify }

@@ -29,15 +29,18 @@ Use `style` for a boolean feedback and `value` for a result schema such as `Sche
 
 ## Choose when controls are available
 
-Companion runs `make` in [src/main.ts](src/main.ts) once per module instance. Mount persistent domains directly. Use `Connection.mount` for each independent connection and mount its session-specific domains inside `whileConnected`.
+Companion runs `make` in [src/main.ts](src/main.ts) once per module instance. Mount persistent domains directly. Then open the connection and list the controls that need a live device in `whileConnected`. Each connection gets a fresh set of those controls.
 
 ```ts
 export const make = Effect.gen(function* () {
 	const settings = yield* ConfigValues
 	const device = yield* Device
+
 	yield* Domain.mount([sources, counter])
-	yield* Connection.mount(settings, {
-		session: device.session,
+
+	yield* Connection.webSocket({
+		client: device,
+		url: settings.select(({ url }) => url),
 		whileConnected: Domain.mount([discovery, activity]),
 	})
 }).pipe(Effect.provideServiceEffect(Device, Device.make))
@@ -52,7 +55,7 @@ export default Module.define({ config: ConfigValues, upgrades, make })
 | [Source discovery](src/domains/sources.ts) | **Request sources** is available as soon as the socket opens, even before the first inventory.    |
 | [Activity](src/domains/activity.ts)        | Clears its values and removes its controls on disconnect. Starts at zero on each new connection.  |
 
-If every control needs a live device, mount all domains in `whileConnected`. This Effect must finish before the supervisor starts listening. Use a domain reaction to wait for incoming messages.
+If every control needs a live device, mount all domains in `whileConnected`. Setup runs before the first message is processed, so use a domain reaction for ongoing work.
 
 ## Build your module
 
@@ -60,25 +63,34 @@ If every control needs a live device, mount all domains in `whileConnected`. Thi
 
 [BaseConfig](src/config.ts) is a synchronous Effect that builds the form schema. Use [Field](src/module-api/fields.ts) to define each editor and its decoded type together. Read previous values with `Module.currentConfig` when the form depends on device discovery.
 
-Derive the live service once with `export const ConfigValues = Module.configValues(BaseConfig)`. Register it as `config: ConfigValues` in `Module.define`. Each module instance gets its own settings, shared by the device and domains.
+Derive the live service once with `export const ConfigValues = Module.configValues(BaseConfig)`. Register it as `config: ConfigValues` in `Module.define`. Each module instance gets its own settings. Read them with `const settings = yield* ConfigValues` in a service or domain.
 
 ```ts
-const settings = yield * ConfigValues
-const targets = settings.changes.pipe(
-	Stream.map(({ target }) => target),
-	Stream.changes,
-)
+const target = settings.select(({ target }) => target)
 ```
 
-- Read the current snapshot with `yield* settings.get`. It returns `Option.none()` until the settings are valid.
-- Subscribe to `settings.changes` for the current valid values and subsequent edits or device reports.
+- Select only the values you need. A selection is read-only.
+- Read the current value with `yield* target.get`. It returns `Option.none()` until the settings are valid.
+- Subscribe to `target.changes` for the current value and later changes to it. Edits to other settings are skipped.
 - Save stable discovery data with `settings.update` and `Field.stored`. Use `Field.secret` for credentials.
 
 ### Connect to a device
 
-Each Companion instance gets one [Device](src/device.ts) service. A domain uses `const device = yield* Device` to subscribe to `device.increments` or `device.sources`, or to run a command with `yield* device.requestSources`. Persistent subscriptions survive reconnects.
+Companion’s SDK handles IPC with the host. Everything below is about the external device.
 
-Define incoming and outgoing schemas in the device service. `webSocketClient` handles JSON conversion and sends commands in order on the current socket. A call made offline fails with `ConnectionError`. Pending commands are never replayed on a new connection. `Connection.mount` reuses a live session while its key stays the same. A new key closes the old session first. Invalid settings stop the connection, and returning `Option.none()` from `session` selects offline mode.
+1. Describe the messages in [src/device.ts](src/device.ts). `Rpc.Service` turns an incoming and an outgoing schema into a service.
+2. Open the connection in [src/main.ts](src/main.ts) with `Connection.webSocket`. Pass the device as `client` and select its `url` from the settings. Saving an unchanged URL keeps a healthy socket open. Clearing the URL selects offline mode.
+3. Get the device in any domain with `const device = yield* Device`.
+
+```ts
+device.receive(Increment) // a Stream of one kind of message
+device.send({ command: 'requestSources' }) // an Effect
+```
+
+- Subscriptions survive reconnects. Invalid messages are logged and skipped.
+- Commands are sent in order. Offline commands fail with `ConnectionError`. Pending commands are never replayed on a new connection.
+- A domain inside `whileConnected` can read `yield* CurrentConnection` to see which URL it belongs to. Mounting that domain anywhere else is a type error.
+- For another text protocol, implement `Transport` and pass `device.session(transport)` to `Connection.mount`. Select every setting the session depends on, including credentials. A change to any of them reconnects.
 
 The [supervisor](src/module-api/connection.ts) retries transient failures with exponential backoff and jitter. Authentication and configuration failures wait for settings to be reapplied. Use [ModuleStatus](src/module-api/module-status.ts) to set and clear named warnings independently. Native Effect logs go to Companion.
 

@@ -1,5 +1,5 @@
 import { Effect, Ref, Schema, Semaphore, Stream } from 'effect'
-import { Device } from '../device.ts'
+import { Device, Increment } from '../device.ts'
 import { Domain } from '../module-api/index.ts'
 
 export const activity = Domain.define({
@@ -42,7 +42,7 @@ export const activity = Domain.define({
 		)
 
 		return {
-			reactions: [record(0), device.increments.pipe(Stream.runForEach(({ amount }) => record(amount)))],
+			reactions: [record(0), device.receive(Increment).pipe(Stream.runForEach(({ amount }) => record(amount)))],
 			actions: { clearActivity: () => record(0) },
 			feedbacks: { hasActivity: () => Ref.get(total).pipe(Effect.map((count) => count > 0)) },
 		}

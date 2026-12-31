@@ -5,7 +5,15 @@ export { Field } from './fields.ts'
 export { Domain } from './domain.ts'
 export type { Definitions, Reaction } from './domain-registry.ts'
 export { Upgrade, UpgradeInput } from './upgrades.ts'
-export { Connection, webSocket, webSocketClient, ConnectionError, type Session } from './connection.ts'
+export {
+	Connection,
+	ConnectionError,
+	CurrentConnection,
+	webSocketTransport,
+	type Session,
+	type Transport,
+} from './connection.ts'
+export { Rpc, type RpcClient } from './rpc.ts'
 export { ModuleBase, type Lifecycle } from './module-base.ts'
 export { ActionContext, type ActionDefinition, type FeedbackDefinition } from './callbacks.ts'
 export type { ModuleCommands, RecordedAction, ActionDefinitions, FeedbackDefinitions } from './module-api.ts'
@@ -40,4 +48,4 @@ export type {
 	JsonObject,
 	JsonValue,
 } from '@companion-module/base'
-export type { Settings } from './settings.ts'
+export type { Selection, Settings } from './settings.ts'

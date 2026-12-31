@@ -10,9 +10,12 @@ import { upgrades } from './upgrades.ts'
 export const make = Effect.gen(function* () {
 	const settings = yield* ConfigValues
 	const device = yield* Device
+
 	yield* Domain.mount([sources, counter])
-	yield* Connection.mount(settings, {
-		session: device.session,
+
+	yield* Connection.webSocket({
+		client: device,
+		url: settings.select(({ url }) => url),
 		whileConnected: Domain.mount([discovery, activity]),
 	})
 }).pipe(Effect.provideServiceEffect(Device, Device.make))

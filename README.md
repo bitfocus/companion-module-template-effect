@@ -20,27 +20,28 @@ Companion runs `make` in [src/main.ts](src/main.ts) once per module instance. Ca
 ```ts
 export const make = Effect.fn('Example.make')(
 	function* (settings: Settings<BaseConfig>) {
-		const feed = yield* Feed
+		const device = yield* Device
 		yield* Domain.mount([sources, counter(settings)])
 		const connection = yield* Connection.make({
-			whileConnected: Domain.mount([activity]),
+			whileConnected: Domain.mount([discovery, activity]),
 		})
 		return {
-			configure: (config: BaseConfig) => connection.replace(feed.connection(config)),
+			configure: (config: BaseConfig) => connection.replace(device.session(config)),
 			invalidConfig: connection.stop,
 		}
 	},
-	(setup, settings) => Effect.provideServiceEffect(setup, Feed, Feed.make(settings)),
+	(setup, settings) => Effect.provideServiceEffect(setup, Device, Device.make(settings)),
 )
 
 export default Module.define({ config: BaseConfig, upgrades, make })
 ```
 
-| Domain                              | What happens on reconnect                                                                         |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------- |
-| [Counter](src/domains/counter.ts)   | Keeps its total. Local buttons work during an outage.                                             |
-| [Sources](src/domains/sources.ts)   | Keeps the last inventory for the configured URL. Renaming a source preserves its selection by ID. |
-| [Activity](src/domains/activity.ts) | Clears its values and removes its controls on disconnect. Starts at zero on each new connection.  |
+| Domain                                     | What happens on reconnect                                                                         |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| [Counter](src/domains/counter.ts)          | Keeps its total. Local buttons work during an outage.                                             |
+| [Sources](src/domains/sources.ts)          | Keeps the last inventory for the configured URL. Renaming a source preserves its selection by ID. |
+| [Source discovery](src/domains/sources.ts) | **Request sources** is available as soon as the socket opens, even before the first inventory.    |
+| [Activity](src/domains/activity.ts)        | Clears its values and removes its controls on disconnect. Starts at zero on each new connection.  |
 
 If every control needs a live device, mount all domains in `whileConnected`. This Effect must finish before the supervisor starts listening. Use a domain reaction to wait for incoming messages.
 
@@ -56,7 +57,9 @@ If every control needs a live device, mount all domains in `whileConnected`. Thi
 
 ### Connect to a device
 
-Replace [Feed](src/feed.ts) with a service that exposes your device operations and streams. All domains share the same service. Keep the session key stable across unrelated config edits so `connection.replace` can reuse the connection.
+Each Companion instance gets one [Device](src/device.ts) service. A domain uses `const device = yield* Device` to subscribe to `device.increments` or `device.sources`, or to run a command with `yield* device.requestSources`. Persistent subscriptions survive reconnects.
+
+Define incoming and outgoing schemas in the device service. `webSocketClient` handles JSON conversion and sends commands in order on the current socket. A call made offline fails with `ConnectionError`. Pending commands are never replayed on a new connection. Keep the session key stable across unrelated config edits so `connection.replace` can reuse the connection.
 
 The [supervisor](src/module-api/connection.ts) retries transient failures with exponential backoff and jitter. Authentication and configuration failures wait for settings to be reapplied. Use [ModuleStatus](src/module-api/module-status.ts) to set and clear named warnings independently. Native Effect logs go to Companion.
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Deferred, Effect, Fiber, Layer, Option, Schema, Stream, SubscriptionRef } from 'effect'
-import { Feed } from '../src/feed.ts'
+import { Device } from '../src/device.ts'
 import { companionLogger } from '../src/module-api/logger.ts'
 import { BaseConfig } from '../src/config.ts'
 import { counter } from '../src/domains/counter.ts'
@@ -20,7 +20,7 @@ const press = (amount: number) => ({
 const mountCounter = Effect.gen(function* () {
 	const { settings, accept } = yield* makeSettings(BaseConfig, yield* makeSettingsState<BaseConfig>())
 	yield* accept({})
-	const domain = yield* counter(settings).pipe(Effect.provideService(Feed, yield* Feed.make(settings)))
+	const domain = yield* counter(settings).pipe(Effect.provideService(Device, yield* Device.make(settings)))
 	yield* Domain.mount([Effect.succeed(domain)])
 	return { actions: domain.actions, settings }
 }).pipe(withDomains)

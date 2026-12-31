@@ -1,7 +1,19 @@
 import { Effect, Option, Ref, Schema, Stream } from 'effect'
 import type { Source } from '../config.ts'
-import { Feed } from '../feed.ts'
+import { Device } from '../device.ts'
 import { Domain, Field } from '../module-api/index.ts'
+
+// Available as soon as the device connects, even before the first inventory.
+export const discovery = Domain.define({
+	name: 'Source discovery',
+	variables: Schema.Struct({}),
+	actions: { requestSources: { name: 'Request sources', options: Schema.Struct({}) } },
+	feedbacks: {},
+	handlers: Effect.fn('Discovery.handlers')(function* () {
+		const device = yield* Device
+		return { actions: { requestSources: () => device.requestSources }, feedbacks: {} }
+	}),
+})
 
 // The router supplies the IDs and names. Renaming an input must not invalidate saved buttons.
 function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<Source['id']>>) {
@@ -61,9 +73,9 @@ function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<So
 }
 
 export const sources = Effect.gen(function* () {
-	const feed = yield* Feed
+	const device = yield* Device
 	const selected = yield* Ref.make(Option.none<Source['id']>())
-	const inventory = feed.sources.pipe(
+	const inventory = device.sources.pipe(
 		Stream.tap((items) =>
 			Ref.update(
 				selected,

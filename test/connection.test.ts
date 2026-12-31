@@ -7,7 +7,15 @@ import { Socket } from 'effect/socket'
 import { BaseConfig } from '../src/config.ts'
 import definition from '../src/main.ts'
 import { ModuleBase } from '../src/module-api/module-base.ts'
-import { Domain, Connection, ConnectionError, ModuleStatus, Status, type Session } from '../src/module-api/index.ts'
+import {
+	Domain,
+	Connection,
+	ConnectionError,
+	ModuleStatus,
+	Status,
+	webSocketClient,
+	type Session,
+} from '../src/module-api/index.ts'
 import { supervise } from '../src/module-api/connection.ts'
 import { testApi, withDomains } from './api.ts'
 
@@ -99,16 +107,103 @@ await test('a stalled open times out, switching cancels retry, and scope closure
 })
 
 class FakeSocket extends EventTarget {
-	readonly readyState = 0
+	readyState = 0
 	closed = false
 	close() {
 		this.closed = true
 	}
-	send() {}
+	readonly sent: string[] = []
+	send(data: string) {
+		this.sent.push(data)
+	}
 	receive(data: string) {
 		this.dispatchEvent(Object.assign(new Event('message'), { data }))
 	}
 }
+
+await test('commands use the current session of their own client and are never replayed', async () => {
+	const sockets: FakeSocket[] = []
+	const socket = Layer.succeed(Socket.WebSocketConstructor, () => {
+		const client = new FakeSocket()
+		sockets.push(client)
+		return client
+	})
+	const tick = TestClock.adjust(Duration.millis(1))
+	const makeClient = webSocketClient({
+		incoming: Schema.String,
+		outgoing: Schema.Struct({ value: Schema.Int }),
+		receive: () => Effect.void,
+	})
+	const program = Effect.gen(function* () {
+		const one = yield* makeClient
+		const two = yield* makeClient
+		const first = yield* Connection.make()
+		const second = yield* Connection.make()
+		const send = one.send({ value: 1 })
+		assert.ok(Schema.is(ConnectionError)(yield* Effect.flip(send)))
+		yield* first.replace(Option.some(one.session('ws://one')))
+		yield* second.replace(Option.some(two.session('ws://two')))
+		yield* tick
+		assert.ok(Schema.is(ConnectionError)(yield* Effect.flip(send)))
+		for (const client of sockets) {
+			client.dispatchEvent(new Event('open'))
+		}
+		yield* tick
+		assert.ok(Schema.isSchemaError(yield* Effect.flip(one.send({ value: 1.5 }))))
+		yield* send
+		yield* second.stop
+		assert.ok(Schema.is(ConnectionError)(yield* Effect.flip(two.send({ value: 2 }))))
+		yield* one.send({ value: 3 })
+		assert.deepEqual(sockets[0].sent, ['{"value":1}', '{"value":3}'])
+		assert.deepEqual(sockets[1].sent, [])
+		yield* first.replace(Option.some(one.session('ws://replacement')))
+		yield* tick
+		sockets[2].dispatchEvent(new Event('open'))
+		yield* tick
+		assert.equal(sockets[2].sent.length, 0)
+		yield* send
+		assert.deepEqual(sockets[2].sent, ['{"value":1}'])
+	})
+	await Effect.runPromise(
+		program.pipe(Effect.scoped, Effect.provide(Layer.mergeAll(testApi(), TestClock.layer(), socket))),
+	)
+})
+
+await test('closing a session fails blocked and queued writes without sending the next command', async () => {
+	class BlockedSocket extends FakeSocket {
+		readonly bufferedAmount = 1024 * 1024
+		pause() {}
+		resume() {}
+	}
+	const socket = new BlockedSocket()
+	const transport = Layer.succeed(Socket.WebSocketConstructor, () => socket)
+	const tick = TestClock.adjust(Duration.millis(1))
+	const program = Effect.gen(function* () {
+		const client = yield* webSocketClient({
+			incoming: Schema.String,
+			outgoing: Schema.String,
+			receive: () => Effect.void,
+		})
+		const supervisor = yield* Connection.make()
+		yield* supervisor.replace(Option.some(client.session('ws://one')))
+		yield* tick
+		socket.readyState = 1
+		socket.dispatchEvent(new Event('open'))
+		yield* tick
+		const first = yield* Effect.forkChild(Effect.flip(client.send('first')))
+		yield* tick
+		const queued = yield* Effect.forkChild(Effect.flip(client.send('next')))
+		yield* tick
+		assert.deepEqual(socket.sent, ['"first"'])
+		yield* supervisor.stop
+		assert.ok(Schema.is(ConnectionError)(yield* Fiber.join(first)))
+		assert.ok(Schema.is(ConnectionError)(yield* Fiber.join(queued)))
+		assert.deepEqual(socket.sent, ['"first"'])
+	})
+	await Effect.runPromise(
+		program.pipe(Effect.scoped, Effect.provide(Layer.mergeAll(testApi(), TestClock.layer(), transport))),
+	)
+})
 
 await test('WebSocket waits for open, validates packets, reconnects and stops on invalid config or shutdown', async () => {
 	const sockets: FakeSocket[] = []
@@ -116,6 +211,8 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 	const values: Record<string, unknown> = {}
 	let actions: ActionDefinitions = {}
 	const activity = () => actions.clearActivity
+	const request = () => actions.requestSources
+	const event = { actionId: 'requestSources', options: {}, id: 'request', controlId: 'button', surfaceId: undefined }
 	let publications = 0
 	const api = testApi(
 		{
@@ -147,9 +244,15 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 		yield* TestClock.adjust(Duration.millis(1))
 		assert.equal(statuses.at(-1), Status.Connecting)
 		assert.equal(activity(), undefined)
+		assert.equal(request(), undefined)
 		sockets[0].dispatchEvent(new Event('open'))
 		yield* TestClock.adjust(Duration.millis(1))
 		assert.equal(statuses.at(-1), Status.Ok)
+		const oldRequest = request()
+		assert.ok(oldRequest)
+		assert.equal(sockets[0].sent.length, 0)
+		yield* oldRequest.callback(event)
+		assert.deepEqual(sockets[0].sent, ['{"command":"requestSources"}'])
 		for (const message of ['{', '{}', '{"amount":0}', '{"amount":4}']) {
 			sockets[0].receive(message)
 		}
@@ -166,12 +269,20 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 		assert.equal(sockets.length, 2)
 		assert.ok(sockets[0].closed)
 		assert.equal(activity(), undefined)
+		assert.equal(request(), undefined)
 		assert.ok(actions.add)
 		assert.equal(values.updates, undefined)
 		assert.equal(values.lastAmount, undefined)
 		sockets[1].dispatchEvent(new Event('open'))
 		yield* TestClock.adjust(Duration.millis(1))
 		assert.ok(activity())
+		yield* oldRequest.callback(event)
+		assert.equal(sockets[0].sent.length, 1)
+		assert.equal(sockets[1].sent.length, 0)
+		const freshRequest = request()
+		assert.ok(freshRequest)
+		yield* freshRequest.callback(event)
+		assert.deepEqual(sockets[1].sent, ['{"command":"requestSources"}'])
 		assert.equal(values.updates, 0)
 		assert.equal(values.lastAmount, 0)
 		sockets[0].receive('{"amount":10}')
@@ -188,6 +299,7 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 		yield* configure({ url: 'https://invalid' })
 		assert.ok(sockets[1].closed)
 		assert.equal(activity(), undefined)
+		assert.equal(request(), undefined)
 		assert.equal(values.updates, undefined)
 		yield* TestClock.adjust(Duration.minutes(1))
 		assert.equal(sockets.length, 2)
@@ -478,7 +590,7 @@ await test('cached controls are ready before the socket opens and discovery can 
 })
 
 await test(
-	'a burst larger than the feed buffer reaches both domains without rebuilding definitions',
+	'a burst larger than the device event buffer reaches both domains without rebuilding definitions',
 	{ timeout: Duration.toMillis(Duration.seconds(5)) },
 	async () => {
 		const drained = await Effect.runPromise(Deferred.make<void>())

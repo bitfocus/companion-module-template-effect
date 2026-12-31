@@ -1,6 +1,6 @@
 import { Effect, Equal, Option, Ref, Schema, Semaphore, Stream } from 'effect'
 import { Domain, Field, type Settings } from '../module-api/index.ts'
-import { Feed } from '../feed.ts'
+import { Device } from '../device.ts'
 import { type BaseConfig, amountRange } from '../config.ts'
 
 const Increment = Schema.Struct({
@@ -77,7 +77,7 @@ export const counter = (settings: Settings<BaseConfig>) =>
 
 			const add = ({ amount }: typeof Increment.Type) => update((count) => count + amount)
 
-			const feed = yield* Feed
+			const device = yield* Device
 			return {
 				reactions: [
 					settings.changes.pipe(
@@ -85,7 +85,7 @@ export const counter = (settings: Settings<BaseConfig>) =>
 						Stream.changes,
 						Stream.runForEach(updateTarget),
 					),
-					feed.increments.pipe(
+					device.increments.pipe(
 						Stream.runForEach((increment) =>
 							add(increment).pipe(Effect.catch((error) => Effect.logWarning(error.message))),
 						),

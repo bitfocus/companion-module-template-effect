@@ -26,6 +26,8 @@ Set **Manual source count** to 0 for automatic discovery. Companion remembers th
 
 For offline programming, set a count from 1 to 1024. This fixes the source IDs to 1 through that count. Discovered names still appear for matching IDs. Return to 0 to follow the device's full list.
 
+While connected, press **Request sources** to send `{"command":"requestSources"}` to the server. The server can reply with its current inventory or announce changes on its own.
+
 A server can announce a complete list of sources with a message such as `{"model":"Router Mini","sources":[{"id":2,"label":"Camera"},{"id":7,"label":"Replay"}]}`. Each source gets a preset. The **Select source** action changes the local selection, and **Source selected** highlights the corresponding button. This example does not send routing commands.
 
 Use `$(counter:selectedSource)` for the selected name and `$(counter:source_7)` for the current label of source 7. The server can rename sources by sending the updated list with the same numeric IDs. IDs must be unique integers from 1 to 65535. Send `{"model":"Router Mini","sources":[]}` to remove the source controls.

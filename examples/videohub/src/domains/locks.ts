@@ -1,5 +1,5 @@
 import { Effect, Option, Schema, Stream } from 'effect'
-import { Action, Domain, Feedback, Preset } from '../../../../src/module-api/index.ts'
+import { Action, Domain, Feedback, Preset, Variable } from '../../../../src/module-api/index.ts'
 import { Color } from '../colors.ts'
 import { commands } from '../hub/commands.ts'
 import { lockFields, parseLockState, portField } from '../fields.ts'
@@ -7,8 +7,8 @@ import { Hub, type Lock, isLocked } from '../hub/state.ts'
 import { livePorts } from '../ports.ts'
 import { labelText } from './labels.ts'
 
-export const lockText = (lock: Lock | undefined) =>
-	lock ? { unlocked: 'Unlocked', ours: 'Owned', others: 'Locked' }[lock] : '?'
+const lockNames = { unlocked: 'Unlocked', ours: 'Owned', others: 'Locked' }
+export const lockText = Option.match({ onNone: () => '?', onSome: (lock: Lock) => lockNames[lock] })
 
 // A locked destination keeps its source until it is unlocked.
 export const locks = Effect.gen(function* () {
@@ -31,12 +31,13 @@ export const locks = Effect.gen(function* () {
 	})
 
 	return Domain.make('Locks', {
-		variables: Stream.zipLatestWith(ports.outputs, video.locks.changes, (outputs, locks) =>
-			outputs.map(({ id }) => ({
-				id: `output_${id}_lock_state`,
-				name: `Lock state of output ${id}`,
-				value: lockText(locks.get(id)),
-			})),
+		variables: Stream.map(ports.outputs, (outputs) =>
+			outputs.map(({ id }) =>
+				Variable.make(`output_${id}_lock_state`, {
+					name: `Lock state of output ${id}`,
+					value: video.locks.follow(id).pipe(Stream.map(lockText)),
+				}),
+			),
 		),
 		actions: [ChangeLock],
 		feedbacks: [Locked],

@@ -1,5 +1,5 @@
 import { Effect, Option, Schema, Stream } from 'effect'
-import { Action, Domain, Feedback, Preset, Variables } from '../../../../src/module-api/index.ts'
+import { Action, Domain, Feedback, Preset, Variable, Variables } from '../../../../src/module-api/index.ts'
 import { Color } from '../colors.ts'
 import { commands } from '../hub/commands.ts'
 import type { SerialId } from '../config.ts'
@@ -50,23 +50,20 @@ export const serial = Effect.gen(function* () {
 	})
 
 	return Domain.make('Serial ports', {
-		variables: serials.pipe(
-			Stream.zipLatest(serial.routes.changes),
-			Stream.zipLatestWith(serial.locks.changes, ([serials, routes], locks) =>
-				serials.flatMap(({ id, label }) => [
-					{ id: labelKey(id), name: `Label of serial port ${id}`, value: label },
-					{
-						id: `serial_${id}_route`,
-						name: `Label of serial routed to serial port ${id}`,
-						value: labelOf(serials, routes.get(id)),
-					},
-					{
-						id: `serial_${id}_lock_state`,
-						name: `Lock state of serial ${id}`,
-						value: lockText(locks.get(id)),
-					},
-				]),
-			),
+		variables: Stream.map(serials, (serials) =>
+			serials.flatMap(({ id, label }) => [
+				Variable.make(labelKey(id), { name: `Label of serial port ${id}`, value: label }),
+				Variable.make(`serial_${id}_route`, {
+					name: `Label of serial routed to serial port ${id}`,
+					value: serial.routes
+						.follow(id)
+						.pipe(Stream.map((source) => labelOf(serials, Option.getOrUndefined(source)))),
+				}),
+				Variable.make(`serial_${id}_lock_state`, {
+					name: `Lock state of serial ${id}`,
+					value: serial.locks.follow(id).pipe(Stream.map(lockText)),
+				}),
+			]),
 		),
 		actions: [Rename, Route, ChangeLock],
 		feedbacks: [Routed, Locked],

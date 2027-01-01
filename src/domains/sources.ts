@@ -2,7 +2,7 @@ import { Effect, Option, Schema, Stream, SubscriptionRef } from 'effect'
 import { Color } from '../colors.ts'
 import { ConfigValues, Discovery, sourceChoices, type SourceId } from '../config.ts'
 import { RemoteSession } from '../remote-session.ts'
-import { Action, Domain, Feedback, Field, Preset, Variables } from '../module-api/index.ts'
+import { Action, Domain, Feedback, Field, Preset, Variable, Variables } from '../module-api/index.ts'
 
 // Needs a session only when it is pressed. Offline, that logs that the remote is disconnected.
 const RequestSources = Action.make('requestSources', {
@@ -68,13 +68,14 @@ export const sources = Effect.gen(function* () {
 	return Domain.make('Sources', {
 		actions: [SelectSource],
 		feedbacks: [SourceSelected],
-		variables: Stream.zipLatestWith(changes, selected, (sources, selected) => [
-			{
-				id: 'selectedSource',
+		variables: Stream.map(changes, (sources) => [
+			Variable.make('selectedSource', {
 				name: 'Selected source',
-				value: sources.find(({ id }) => Option.contains(selected, id))?.label ?? '',
-			},
-			...sources.map(({ id, label }) => ({ id: sourceKey(id), name: `Source ${id}`, value: label })),
+				value: selected.pipe(
+					Stream.map((selected) => sources.find(({ id }) => Option.contains(selected, id))?.label ?? ''),
+				),
+			}),
+			...sources.map(({ id, label }) => Variable.make(sourceKey(id), { name: `Source ${id}`, value: label })),
 		]),
 		presets: changes.pipe(
 			Stream.map((sources) =>

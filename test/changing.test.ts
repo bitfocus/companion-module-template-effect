@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { CompanionVariableDefinitions } from '@companion-module/base'
-import { Deferred, Effect, Fiber, Layer, Logger, Schema, Stream, SubscriptionRef } from 'effect'
+import { Deferred, Effect, Fiber, Layer, Logger, Result, Schema, Stream, SubscriptionRef } from 'effect'
 import type { DomainRegistry } from '../src/module-api/domain-registry.ts'
 import { type DomainServices, type Mountable, mount } from '../src/module-api/domain.ts'
 import { configFields } from '../src/module-api/fields.ts'
@@ -13,9 +13,11 @@ import {
 	Feedback,
 	type FeedbackDefinitions,
 	Field,
+	LiveMap,
 	Preset,
 	type PresetDefinitions,
 	Send,
+	Variable,
 } from '../src/module-api/index.ts'
 import { DefaultSend } from '../src/module-api/send.ts'
 import { settle } from '../src/module-api/settle.ts'
@@ -250,7 +252,7 @@ await test('variables and presets from a stream follow it, and values wait for t
 	const labels = Domain.make('Labels', {
 		variables: changes.pipe(
 			Stream.map((ports) =>
-				ports.map(({ id, label }) => ({ id: `label_${id}`, name: `Label ${id}`, value: label })),
+				ports.map(({ id, label }) => Variable.make(`label_${id}`, { name: `Label ${id}`, value: label })),
 			),
 		),
 		presets: changes.pipe(
@@ -276,6 +278,81 @@ await test('variables and presets from a stream follow it, and values wait for t
 		assert.deepEqual(shown.values, [{ label_2: 'Replay' }])
 	})
 	await run([labels], program)
+})
+
+await test('a variable can follow a stream of its own', async () => {
+	const { shown, run } = companion()
+	const ports = await portsRef([camera, replay])
+	const levels = await Effect.runPromise(LiveMap.make<number, number>())
+	const following = new Map<number, number>()
+	const count = (id: number, by: number) => Effect.sync(() => following.set(id, (following.get(id) ?? 0) + by))
+	const level = (id: number) =>
+		Stream.unwrap(
+			Effect.acquireRelease(count(id, 1), () => count(id, -1)).pipe(
+				Effect.as(levels.follow(id).pipe(Stream.filterMap(Result.fromOption(() => undefined)))),
+			),
+		)
+	const meters = Domain.make('Meters', {
+		variables: SubscriptionRef.changes(ports).pipe(
+			Stream.map((ports) =>
+				ports.map(({ id, label }) => Variable.make(`level_${id}`, { name: label, value: level(id) })),
+			),
+		),
+	})
+	const program = Effect.gen(function* () {
+		// Without a value yet, Companion only hears that they exist.
+		assert.deepEqual(Object.keys(shown.variables), ['level_1', 'level_2'])
+		assert.deepEqual(shown.values, [])
+		yield* levels.set([[2, 5]])
+		yield* wait
+		assert.deepEqual(shown.values.splice(0), [{ level_2: 5 }])
+		assert.equal(shown.updates, 1)
+		// A new name starts a new stream, and the value stays.
+		yield* SubscriptionRef.set(ports, [camera, { ...replay, label: 'Jib' }])
+		yield* wait
+		assert.deepEqual(shown.variables, { level_1: { name: 'Camera' }, level_2: { name: 'Jib' } })
+		assert.deepEqual(shown.values, [])
+		yield* SubscriptionRef.set(ports, [camera])
+		yield* wait
+		assert.deepEqual(shown.values.splice(0), [{ level_2: undefined }])
+		assert.deepEqual(
+			[...following],
+			[
+				[1, 1],
+				[2, 0],
+			],
+		)
+		yield* levels.set([[2, 6]])
+		yield* wait
+		assert.deepEqual(shown.values, [])
+	})
+	await run([meters], program)
+	assert.ok([...following.values()].every((total) => total === 0))
+})
+
+await test('a variable whose stream fails is cleared, and the others go on', async () => {
+	const { shown, run } = companion()
+	const level = await Effect.runPromise(SubscriptionRef.make(1))
+	const broken = await Effect.runPromise(Deferred.make<never, { readonly message: string }>())
+	const domain = Domain.make('Meters', {
+		variables: [
+			Variable.make('works', { name: 'Works', value: SubscriptionRef.changes(level) }),
+			Variable.make('breaks', {
+				name: 'Breaks',
+				value: Stream.concat(Stream.make('on'), Stream.fromEffect(Deferred.await(broken))),
+			}),
+			Variable.make('fixed', { name: 'Fixed', value: 'always' }),
+		],
+	})
+	const program = Effect.gen(function* () {
+		assert.deepEqual(shown.values.splice(0), [{ works: 1, breaks: 'on', fixed: 'always' }])
+		yield* Deferred.fail(broken, { message: 'The meter is gone.' })
+		yield* SubscriptionRef.set(level, 2)
+		yield* wait
+		assert.deepEqual(Object.assign({}, ...shown.values), { works: 2, breaks: undefined })
+		assert.deepEqual(shown.logs, ['The meter is gone.'])
+	})
+	await run([domain], program)
 })
 
 await test('a mistake in a list from a device is reported, and the rest still works', async () => {

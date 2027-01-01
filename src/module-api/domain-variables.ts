@@ -16,13 +16,6 @@ interface Connection {
 	readonly isOpen: () => boolean
 }
 
-/** One variable with its name in Companion and the value it has now. */
-export interface Variable {
-	readonly id: string
-	readonly name: string
-	readonly value: CompanionVariableValue
-}
-
 // What a domain needs to send the values of its variables.
 export interface Outbox {
 	/** Sends what is still waiting, now. An action does this by itself before it finishes. */
@@ -253,14 +246,11 @@ export const makeListed = Effect.fn('Variables.listed')(function* () {
 		flush: Effect.andThen(settle, flush),
 		check,
 		connect,
-		/** Takes the values of variables that Companion knows about. */
-		show: (variables: readonly Variable[]) =>
-			Effect.suspend(() => {
-				const ids = new Set(variables.map(({ id }) => id))
-				;[...latest.keys()].filter((id) => !ids.has(id)).forEach(forget)
-				const changed = put(variables.map(({ id, value }) => [id, value]))
-				return changed.length ? Effect.asVoid(announce(variables)) : Effect.void
-			}),
+		/** Takes values of variables that Companion knows about. */
+		set: (values: readonly (readonly [string, CompanionVariableValue])[]) =>
+			Effect.suspend(() => (put(values).length ? Effect.asVoid(announce(values)) : Effect.void)),
+		/** Forgets all others. */
+		keep: (ids: ReadonlyMap<string, unknown>) => [...latest.keys()].filter((id) => !ids.has(id)).forEach(forget),
 	}
 })
 

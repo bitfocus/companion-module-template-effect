@@ -2,20 +2,13 @@ import type { CompanionPresetDefinitions } from '@companion-module/base'
 import { Array, Effect, Exit, Predicate, Schema, Scope, Stream } from 'effect'
 import type { Action, ActionUse, Feedback, Host, Installable, Preset, Value } from './controls.ts'
 import { DomainRegistry, type Definitions, type Installed, type Reaction } from './domain-registry.ts'
-import {
-	CreatedVariables,
-	type Outbox,
-	type Variable,
-	Variables,
-	makeListed,
-	withLabel,
-	type VariableSchema,
-} from './domain-variables.ts'
+import { CreatedVariables, type Outbox, Variables, withLabel, type VariableSchema } from './domain-variables.ts'
 import { liveChoices } from './fields.ts'
 import { type LiveForm, followForm } from './live-form.ts'
 import { ModuleApi } from './module-api.ts'
 import { ModuleContext } from './module-context.ts'
 import type { ModuleStatus } from './module-status.ts'
+import { type Variable, trackVariables } from './variable.ts'
 
 const presetColors = { text: 0xffffff, background: 0x142338 } as const
 
@@ -58,7 +51,7 @@ interface DomainOptions<
 	LiveA extends readonly AnyAction[] = readonly never[],
 	LiveF extends readonly AnyFeedback[] = readonly never[],
 > {
-	/** From `Variables.make`, or a list of them with their values. */
+	/** From `Variables.make`, or a list made with `Variable.make`. */
 	readonly variables?: V
 	readonly actions?: readonly A[] | Changing<LiveA>
 	readonly feedbacks?: readonly F[] | Changing<LiveF>
@@ -154,32 +147,13 @@ const followControls = Effect.fn('Domain.controls')(function* <Definition>(
 	}
 })
 
-// Lists that change have to wait for Companion before they can send values for new variables.
 const followVariables = Effect.fn('Domain.variables')(function* (
 	source: Listed<Variable>,
 	changed: Effect.Effect<void>,
 ) {
-	const outbox = yield* makeListed()
-	let latest: readonly Variable[] = []
-	let offered = latest
-	let known = new Map<string, string>()
-	const show = Effect.suspend(() => outbox.show(latest.filter(({ id }) => known.has(id))))
-	yield* followList(source, (variables) => {
-		latest = variables
-		const isKnown = variables.length === known.size && variables.every(({ id, name }) => known.get(id) === name)
-		return Effect.andThen(isKnown ? Effect.void : changed, show)
-	})
-	return {
-		outbox,
-		show,
-		offer: Effect.sync(() => {
-			offered = latest
-			return offered.map(({ id, name }) => [id, { name }] as const)
-		}),
-		accepted: Effect.sync(() => {
-			known = new Map(offered.map(({ id, name }) => [id, name]))
-		}),
-	}
+	const tracking = yield* trackVariables(changed)
+	yield* followList(source, tracking.update)
+	return tracking
 })
 
 // Variables with a schema never change, except for their values.
@@ -297,7 +271,11 @@ function make(
 		return {
 			name,
 			definitions,
-			canChange: acting.canChange || showing.canChange || Stream.isStream(presets) || Stream.isStream(variables),
+			canChange:
+				acting.canChange ||
+				showing.canChange ||
+				Stream.isStream(presets) ||
+				(variables !== undefined && !isVariables(variables)),
 			offer: Effect.gen(function* () {
 				isOffered = true
 				return {

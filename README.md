@@ -142,7 +142,7 @@ export const sources = Effect.gen(function* () {
 	return Domain.make('Sources', {
 		actions: [SelectSource],
 		variables: Stream.map(changes, (sources) =>
-			sources.map(({ id, label }) => ({ id: `source_${id}`, name: `Source ${id}`, value: label })),
+			sources.map(({ id, label }) => Variable.make(`source_${id}`, { name: `Source ${id}`, value: label })),
 		),
 		presets: Stream.map(changes, (sources) =>
 			sources.map(({ id, label }) =>
@@ -158,7 +158,7 @@ export const sources = Effect.gen(function* () {
 ```
 
 - **Dropdowns:** the default is the first choice, unless you give a `default`. An action or feedback is hidden while its dropdown has nothing to choose from. A button whose choice disappears turns off, and continues when it is back.
-- **Variables:** each one has an `id`, a `name` and a `value`. Combine streams with `Stream.zipLatestWith` when the value comes from somewhere else, as [the routes of the Videohub](examples/videohub/src/domains/routing.ts) do.
+- **Variables:** `value` is [a plain value or a stream](#variables-that-the-device-decides).
 - **Actions and feedbacks** can be a stream as well, for a device that decides which ones there are. Most modules only need live choices. An action that is already running finishes, also when it is no longer in the list.
 - Companion gets the whole list again when names or choices change, so use these streams for what a device _has_. For what it is _doing_, use the values of variables and feedbacks.
 
@@ -240,7 +240,7 @@ When both come from a session, use [`RemoteSession.subscription`](#follow-a-valu
 
 ## Variables
 
-`Variables.make(schema)` creates typed variables. They remember their latest values, so they can also hold the state of the domain. Return them as `variables`, or Companion never sees them. `state.text('level')` shows one in the text of a preset, and `Variables.text('level')` one from another domain. When the device decides which ones exist, [use a stream](#when-the-device-decides) instead.
+`Variables.make(schema)` creates typed variables. They remember their latest values, so they can also hold the state of the domain. Return them as `variables`, or Companion never sees them. `state.text('level')` shows one in the text of a preset, and `Variables.text('level')` one from another domain. When the device decides which ones exist, [use `Variable.make`](#variables-that-the-device-decides) instead.
 
 ```ts
 state.update({ level: 5 }) // some of the values
@@ -272,6 +272,24 @@ const urgentMute = (changes: Stream.Stream<Partial<typeof State.Type>>) =>
 ```
 
 It can skip elements without losing a value, but it must let one through after the last change.
+
+### Variables that the device decides
+
+`Variable.make` describes one variable. Give `variables` a list of them, or a stream when the list can change. There are two ways to say what each one shows:
+
+```ts
+// A plain value, when it comes with the list
+variables: Stream.map(inputs, (inputs) =>
+	inputs.map(({ id, label }) => Variable.make(`input_${id}`, { name: `Label of input ${id}`, value: label })),
+)
+
+// A stream, when it changes while the list stays the same. Here `level(id)` is a stream of numbers.
+variables: Stream.map(inputs, (inputs) =>
+	inputs.map(({ id }) => Variable.make(`level_${id}`, { name: `Level of input ${id}`, value: level(id) })),
+)
+```
+
+One list can have both. Companion hears about the names only when the list changes, and otherwise only about the values that changed. With a stream, a change to one value leaves the other variables alone. It works like `when` in a feedback: it starts again after a failure, and the variable is empty until then. [The routes of the Videohub](examples/videohub/src/domains/routing.ts) are an example.
 
 **With thousands of variables,** prefer `update` and `read`. Their cost does not depend on how many there are. Adding, removing or renaming variables sends the whole list again, so do that only when the device itself changes.
 

@@ -17,7 +17,7 @@ The [README](README.md) explains the API. These are the rules for changing the c
 - Write each control once with `Action.make`, `Feedback.make` or `Value.make`, with its options and behavior together. Give it a name in PascalCase, and use it in presets through `with`. Never change a published ID.
 - Create variables with `Variables.make(schema)`, return them, and let them hold the state they show. Change them with `update`. Choose a `Send` strategy for values that change often.
 - A feedback is a subscription. Give `when` and `from` a stream of the state they show, and never tell Companion to check them by hand. Use a source that starts with its current value. Keep state with many keys in a `LiveMap`, so a button follows only its own. Use `Live.from` when the first value has to be fetched.
-- When the device decides what exists, give `choices`, `variables` and `presets` a stream, and write each action and feedback once. Use a stream of `actions` or `feedbacks` only when the device decides which of those there are. Keep these streams to what the device has, and show what it is doing with values.
+- When the device decides what exists, give `choices`, `variables` and `presets` a stream, and write each action and feedback once. Use a stream of `actions` or `feedbacks` only when the device decides which of those there are. Keep these streams to what the device has. Show what it is doing with a stream as the `value` of `Variable.make`, and in feedbacks.
 
 ### Settings
 

@@ -1,5 +1,5 @@
 import { Effect, Option, Schema, Stream } from 'effect'
-import { Action, Domain, Feedback, Preset } from '../../../../src/module-api/index.ts'
+import { Action, Domain, Feedback, Preset, Variable } from '../../../../src/module-api/index.ts'
 import { Color } from '../colors.ts'
 import { commands } from '../hub/commands.ts'
 import type { InputId, OutputId } from '../config.ts'
@@ -73,19 +73,20 @@ export const routing = Effect.gen(function* () {
 	}
 
 	return Domain.make('Routing', {
-		variables: Stream.zipLatestWith(ports.changes, video.routes.changes, ({ inputs, outputs }, routes) =>
-			outputs.flatMap(({ id }) => [
-				{
-					id: `output_${id}_input`,
-					name: `Label of input routed to output ${id}`,
-					value: labelOf(inputs, routes.get(id)),
-				},
-				{
-					id: `output_${id}_input_id`,
-					name: `Id of input routed to output ${id}`,
-					value: routes.get(id) ?? '?',
-				},
-			]),
+		variables: Stream.map(ports.changes, ({ inputs, outputs }) =>
+			outputs.flatMap(({ id }) => {
+				const source = video.routes.follow(id).pipe(Stream.map(Option.getOrUndefined))
+				return [
+					Variable.make(`output_${id}_input`, {
+						name: `Label of input routed to output ${id}`,
+						value: source.pipe(Stream.map((source) => labelOf(inputs, source))),
+					}),
+					Variable.make(`output_${id}_input_id`, {
+						name: `Id of input routed to output ${id}`,
+						value: source.pipe(Stream.map((source) => source ?? '?')),
+					}),
+				]
+			}),
 		),
 		actions: [Route, RouteRouted, RouteToPrevious],
 		feedbacks: [Routed],

@@ -1,12 +1,9 @@
 import type { CompanionFeedbackInfo } from '@companion-module/base'
-import { Duration, Effect, Equal, Fiber, Predicate, Result, Schedule, type Schema, type Scope, Stream } from 'effect'
+import { Effect, Equal, type Fiber, Predicate, Result, type Schema, type Scope, Stream } from 'effect'
 import type { DomainServices } from './domain.ts'
 import { Json } from './json.ts'
+import { type Message, keepFollowing, stopFollowing, warn } from './keep-following.ts'
 import type { LiveForm } from './live-form.ts'
-
-interface Message {
-	readonly message: string
-}
 
 // What the buttons of a domain need from it.
 export interface ButtonHost {
@@ -24,8 +21,6 @@ interface Button<Output> {
 	answered: boolean
 	fiber?: Fiber.Fiber<void>
 }
-
-const retry = Schedule.min([Schedule.exponential(Duration.seconds(1)), Schedule.spaced(Duration.seconds(30))])
 
 /**
  * Companion asks for the state of a button, and a stream tells it. Each button gets its own stream, which
@@ -46,7 +41,6 @@ export function follow<Input, Result, Output, E extends Message, R extends Domai
 	const { source, fallback, encode } = control
 	const decode = Json.decode(control.options)
 	const buttons = new Map<string, Button<Output>>()
-	const warn = ({ message }: Message) => Effect.logWarning(message)
 
 	const showOn = (button: Button<Output>) => (output: Output) =>
 		Effect.suspend(() => {
@@ -58,23 +52,13 @@ export function follow<Input, Result, Output, E extends Message, R extends Domai
 		})
 	const listen = (input: Input, button: Button<Output>) => {
 		const show = showOn(button)
-		return Stream.suspend(() => source(input, button.event)).pipe(
-			Stream.runForEach((result) =>
-				Effect.matchEffect(encode(result), { onFailure: warn, onSuccess: (output) => show(output) }),
-			),
-			Effect.tapError((error) => Effect.andThen(warn(error), show(fallback))),
-			Effect.retry(retry),
-			Effect.ignore,
-			Effect.catchDefect((defect) =>
-				Effect.andThen(Effect.logError('This stopped because of a bug in the module.', defect), show(fallback)),
-			),
-			Effect.scoped,
-			Effect.interruptible,
+		return keepFollowing(
+			Stream.suspend(() => source(input, button.event)),
+			(result) => Effect.matchEffect(encode(result), { onFailure: warn, onSuccess: show }),
+			show(fallback),
 		)
 	}
-	// Stopping can include a last message to the remote, and nobody has to wait for that.
-	const stop = (fiber: Fiber.Fiber<void> | undefined) =>
-		fiber ? Effect.asVoid(Effect.forkIn(Fiber.interrupt(fiber), lifetime, { startImmediately: true })) : Effect.void
+	const stop = (fiber: Fiber.Fiber<void> | undefined) => stopFollowing(fiber, lifetime)
 	const start = (button: Button<Output>) =>
 		Effect.fromResult(button.chosen).pipe(
 			Effect.flatMap(decode),

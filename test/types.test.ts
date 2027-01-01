@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Context, Effect, Layer, Schema, Stream } from 'effect'
+import { Context, Effect, Layer, Option, Schema, Stream } from 'effect'
 import { ConfigValues } from '../src/config.ts'
 import { RemoteSession } from '../src/remote-session.ts'
 import { counter } from '../src/domains/counter.ts'
@@ -14,6 +14,7 @@ import {
 	Session,
 	Transport,
 	Value,
+	Variable,
 	Variables,
 	Module,
 } from '../src/module-api/index.ts'
@@ -114,6 +115,8 @@ await test('presets can only use controls and variables that exist, with the opt
 				// @ts-expect-error -- The variable does not exist.
 				state.text('x'),
 			),
+		// @ts-expect-error -- Companion cannot show an Option.
+		() => Variable.make('level', { name: 'Level', value: Stream.make(Option.some(1)) }),
 	]
-	assert.equal(mistakes.length, 7)
+	assert.equal(mistakes.length, 8)
 })

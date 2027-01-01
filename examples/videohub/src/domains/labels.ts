@@ -1,5 +1,5 @@
 import { Effect, Schema, Stream } from 'effect'
-import { Action, Domain, Variables } from '../../../../src/module-api/index.ts'
+import { Action, Domain, Variable, Variables } from '../../../../src/module-api/index.ts'
 import { commands } from '../hub/commands.ts'
 import type { InputId, OutputId } from '../config.ts'
 import { labelField, portField } from '../fields.ts'
@@ -35,8 +35,12 @@ export const labels = Effect.gen(function* () {
 
 	return Domain.make('Labels', {
 		variables: Stream.map(ports.changes, ({ inputs, outputs }) => [
-			...inputs.map(({ id, label }) => ({ id: inputKey(id), name: `Label of input ${id}`, value: label })),
-			...outputs.map(({ id, label }) => ({ id: outputKey(id), name: `Label of output ${id}`, value: label })),
+			...inputs.map(({ id, label }) =>
+				Variable.make(inputKey(id), { name: `Label of input ${id}`, value: label }),
+			),
+			...outputs.map(({ id, label }) =>
+				Variable.make(outputKey(id), { name: `Label of output ${id}`, value: label }),
+			),
 		]),
 		actions: [RenameDestination, RenameSource],
 	})

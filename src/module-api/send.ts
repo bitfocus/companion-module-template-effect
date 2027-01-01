@@ -44,7 +44,7 @@ const whenQuiet =
 
 export const Send = { immediately, every, whenQuiet }
 
-/** Used by domains that do not choose a strategy themselves. Set it with `send` in Module.define. */
+/** Used by domains that do not choose a strategy themselves. Set it with `send` in Module.make. */
 export const DefaultSend = Context.Reference<SendStrategy>('companion/DefaultSend', {
 	defaultValue: () => every(Duration.millis(50)),
 })

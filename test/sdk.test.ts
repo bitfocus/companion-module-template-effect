@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import * as Sdk from '@companion-module/base'
-import { Context, Duration, Effect, Function, Match, Option, Redacted, Schema } from 'effect'
+import { Context, Duration, Effect, Function, Layer, Match, Option, Redacted, Schema } from 'effect'
 import {
 	ActionContext,
 	ButtonGraphicsDecorationType,
@@ -24,8 +24,7 @@ import {
 	Upgrade,
 	actionFields,
 	feedbackFields,
-	action,
-	domain,
+	Action,
 } from '../src/module-api/index.ts'
 import { toCompanion } from '../src/module-api/instance.ts'
 
@@ -82,44 +81,55 @@ await test('lifecycle effects access shared services, configuration, independent
 	const ConfigValues = Module.configValues(config)
 	const calls: string[] = []
 	const { Instance } = toCompanion(
-		Module.define({
+		Module.make({
 			config: ConfigValues,
 			options: { disableNewConfigLayout: true },
-			make: Effect.gen(function* () {
-				const device = yield* Device
-				const api = yield* ModuleApi
-				const settings = yield* ConfigValues
-				assert.equal(yield* api.id, 'one')
-				assert.equal((yield* api.instanceOptions).disableNewConfigLayout, true)
-				yield* api.setInstanceOptions({ disableVariableValidation: true })
-				const save = api.saveConfig(yield* config)
-				let saved = false
-				yield* settings.onConfigure(
-					Option.match({
-						onNone: () => Effect.void,
-						onSome: Effect.fn('Test.configure')(function* (current) {
-							yield* device.record('configure ' + current.port)
-							if (!saved) {
-								saved = true
-								assert.equal(Redacted.value(current.key), 'abc')
-								yield* save(current, 'secrets').pipe(Effect.orDie)
-								yield* save(current, 'config').pipe(Effect.orDie)
-							}
-						}),
+			layer: Layer.mergeAll(
+				Layer.effectDiscard(
+					Effect.gen(function* () {
+						const device = yield* Device
+						const api = yield* ModuleApi
+						const settings = yield* ConfigValues
+						assert.equal(yield* api.id, 'one')
+						assert.equal((yield* api.instanceOptions).disableNewConfigLayout, true)
+						yield* api.setInstanceOptions({ disableVariableValidation: true })
+						const save = api.saveConfig(yield* config)
+						let saved = false
+						yield* settings.onConfigure(
+							Option.match({
+								onNone: () => Effect.void,
+								onSome: Effect.fn('Test.configure')(function* (current) {
+									yield* device.record('configure ' + current.port)
+									if (!saved) {
+										saved = true
+										assert.equal(Redacted.value(current.key), 'abc')
+										yield* save(current, 'secrets').pipe(Effect.orDie)
+										yield* save(current, 'config').pipe(Effect.orDie)
+									}
+								}),
+							}),
+						)
+						yield* Effect.addFinalizer(() => device.record('destroy'))
 					}),
-				)
-				yield* Effect.addFinalizer(() => device.record('destroy'))
-				return {
-					http: ({ path }: { path: string }) => device.record(path).pipe(Effect.as({ status: 201 })),
-					recording: (active: boolean) => device.record('record ' + active),
-				}
-			}).pipe(
-				Effect.provideService(Device, {
-					record: (entry) =>
-						Effect.sync(() => {
-							calls.push(entry)
-						}),
-				}),
+				),
+				Module.http(
+					Effect.map(
+						Device,
+						(device) =>
+							({ path }) =>
+								device.record(path).pipe(Effect.as({ status: 201 })),
+					),
+				),
+				Module.recording(Effect.map(Device, (device) => (active) => device.record('record ' + active))),
+			).pipe(
+				Layer.provide(
+					Layer.succeed(Device, {
+						record: (entry) =>
+							Effect.sync(() => {
+								calls.push(entry)
+							}),
+					}),
+				),
 			),
 		}),
 	)
@@ -169,14 +179,13 @@ await test('lifecycle effects access shared services, configuration, independent
 await test('full definitions compose with domain actions and preserve host context, results and cancellation', async (t) => {
 	const config = Schema.Struct({})
 	const options = Schema.Struct({ name: Field.text({ label: 'Name' }) })
-	const device = domain({
-		name: 'Device',
-		actions: {
-			basic: action({
+	const device = Domain.make('Device', {
+		actions: [
+			Action.make('basic', {
 				name: 'Basic',
 				run: (_, event) => ActionContext.use((ctx) => ctx.setCustomVariableValue('basic', event?.surfaceId)),
 			}),
-		},
+		],
 		definitions: {
 			actions: {
 				disabled: false,
@@ -233,10 +242,12 @@ await test('full definitions compose with domain actions and preserve host conte
 		checkFeedbacksById: t.mock.fn(),
 		updateStatus() {},
 	}
-	const { Instance } = toCompanion({
-		config: Module.configValues(Effect.succeed(config)),
-		make: Domain.mount([device]),
-	})
+	const { Instance } = toCompanion(
+		Module.make({
+			config: Module.configValues(Effect.succeed(config)),
+			domains: [device],
+		}),
+	)
 	const instance = new Instance(host)
 	t.after(() => instance.destroy())
 	await instance.init({})
@@ -314,10 +325,11 @@ await test('host commands retain argument order, batching, nullable values and o
 		oscSend: save('osc'),
 		updateStatus: save('status'),
 	}
-	const { Instance } = toCompanion({
-		config: Module.configValues(Effect.succeed(Schema.Struct({}))),
-		make: Effect.succeed({}),
-	})
+	const { Instance } = toCompanion(
+		Module.make({
+			config: Module.configValues(Effect.succeed(Schema.Struct({}))),
+		}),
+	)
 	const instance = new Instance(host)
 	t.after(() => instance.destroy())
 	const program = Effect.gen(function* () {

@@ -46,15 +46,14 @@ export const CreatedVariables = Context.Reference<Set<object> | undefined>('comp
 
 // Presets are written before the label is known, and it can change later.
 const ownLabel = '$(this-connection:'
-/** Shows a variable of this module in a button text, for presets that use one from another domain. */
-export const variableText = (id: string) => `${ownLabel}${id})`
+const variableText = (id: string) => `${ownLabel}${id})`
 export const withLabel = (text: string, label: string) => text.replaceAll(ownLabel, `$(${label}:`)
 
 /**
  * Creates the variables of a domain. They keep their latest values, so they can also hold its state.
  * Reading always gives the latest value. `send` decides when changes go to Companion.
  */
-export const variables = Effect.fn('Domain.variables')(function* <S extends VariableSchema>(
+const make = Effect.fn('Variables.make')(function* <S extends VariableSchema>(
 	schema: S,
 	options: { readonly send?: SendStrategy<Partial<S['Type']>> } = {},
 ) {
@@ -186,6 +185,12 @@ export const variables = Effect.fn('Domain.variables')(function* <S extends Vari
 	;(yield* CreatedVariables)?.add(result)
 	return result
 })
+
+export const Variables = {
+	make,
+	/** Shows a variable of this module in a button text, for presets that use one from another domain. */
+	text: variableText,
+}
 
 function makeEncoder(schema: VariableSchema) {
 	const encoders = new Map<string, ReturnType<typeof Json.encode>>()

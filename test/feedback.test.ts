@@ -7,19 +7,18 @@ import {
 	Domain,
 	Field,
 	Module,
-	Rpc,
 	Session,
 	Transport,
-	domain,
-	feedback,
-	variables,
 	type FeedbackDefinitions,
+	Feedback,
+	Variables,
 } from '../src/module-api/index.ts'
+import { mount } from '../src/module-api/domain.ts'
 import type { Mountable } from '../src/module-api/domain.ts'
 import ModuleInstance from '../src/entrypoint.ts'
 import { toCompanion } from '../src/module-api/instance.ts'
 import { startModule, until, webSocketServer } from './harness.ts'
-import { testApi, withDomains } from './api.ts'
+import { mounted, testApi, withDomains } from './api.ts'
 
 const Options = Schema.Struct({ input: Field.integer({ label: 'Input', min: 1, max: 9, default: 1 }) })
 const tick = TestClock.adjust(Duration.millis(1)).pipe(Effect.repeat({ times: 4 }), Effect.asVoid)
@@ -55,7 +54,7 @@ function run(source: Mountable<never>, use: (panel: Panel) => Effect.Effect<void
 	}
 	const host = Effect.provide(testApi())
 	const program = Effect.gen(function* () {
-		yield* Domain.mount([source])
+		yield* mount([source])
 		yield* tick
 		yield* use({
 			checks,
@@ -82,10 +81,9 @@ await test('each button follows its own stream, and only those that change are c
 	const selected = await Effect.runPromise(SubscriptionRef.make(1))
 	const running = new Map<number, number>()
 	const count = (input: number, by: number) => Effect.sync(() => running.set(input, (running.get(input) ?? 0) + by))
-	const panel = domain({
-		name: 'Panel',
-		feedbacks: {
-			selected: feedback({
+	const panel = Domain.make('Panel', {
+		feedbacks: [
+			Feedback.make('selected', {
 				name: 'Selected',
 				options: Options,
 				style: {},
@@ -98,7 +96,7 @@ await test('each button follows its own stream, and only those that change are c
 						),
 					),
 			}),
-		},
+		],
 	})
 	await run(
 		panel,
@@ -145,19 +143,18 @@ await test('each button follows its own stream, and only those that change are c
 await test('a feedback that follows variables goes out after them, and waits until they are set', async () => {
 	const State = Schema.Struct({ level: Schema.Int, limit: Schema.Int })
 	let update: (change: Partial<typeof State.Type>) => Effect.Effect<void> = () => Effect.void
-	const lamp = Effect.map(variables(State), (state) => {
+	const lamp = Effect.map(Variables.make(State), (state) => {
 		update = (change) => state.update(change)
-		return domain({
-			name: 'Lamp',
+		return Domain.make('Lamp', {
 			variables: state,
-			feedbacks: {
-				selected: feedback({
+			feedbacks: [
+				Feedback.make('selected', {
 					name: 'Too loud',
 					options: Options,
 					style: {},
 					when: state.changes('level', 'limit').pipe(Stream.map(({ level, limit }) => level > limit)),
 				}),
-			},
+			],
 		})
 	})
 	await run(lamp, ({ checks, read }) =>
@@ -178,10 +175,9 @@ await test('a feedback that follows variables goes out after them, and waits unt
 
 await test('a stream that fails turns the button off, and starts again', async () => {
 	let attempts = 0
-	const broken = domain({
-		name: 'Broken',
-		feedbacks: {
-			selected: feedback({
+	const broken = Domain.make('Broken', {
+		feedbacks: [
+			Feedback.make('selected', {
 				name: 'Selected',
 				options: Options,
 				style: {},
@@ -192,7 +188,7 @@ await test('a stream that fails turns the button off, and starts again', async (
 							: Stream.concat(Stream.make(true), Stream.never),
 					),
 			}),
-		},
+		],
 	})
 	await run(broken, ({ checks, read }) =>
 		Effect.gen(function* () {
@@ -275,7 +271,7 @@ await test('an update from before the reply cannot replace the newer value, and 
 	const ConfigValues = Module.configValues(
 		Effect.succeed(Schema.Struct({ port: Field.integer({ label: 'Port', min: 1, max: 65535, default: 1 }) })),
 	)
-	class Remote extends Rpc.Session<Remote>()('test/Remote', {
+	class Remote extends Session.Service<Remote>()('test/Remote', {
 		connect: ConfigValues.read(({ port }) => Transport.webSocket(`ws://127.0.0.1:${port}`)),
 		incoming: Schema.Union([Report, Answer]),
 		outgoing: Command,
@@ -297,10 +293,10 @@ await test('an update from before the reply cannot replace the newer value, and 
 			watch(input).pipe(
 				Stream.runForEach((value) => Effect.sync(() => seen[input].push(Option.getOrNull(value)?.on))),
 			)
-		return domain({ name: 'Watcher', reactions: [note(1), note(2)] })
+		return Domain.make('Watcher', { reactions: [note(1), note(2)] })
 	})
 	// Messages wait until this has started, but a reply does not.
-	const slow = Effect.as(Effect.sleep(Duration.millis(150)), domain({ name: 'Slow' }))
+	const slow = Effect.as(Effect.sleep(Duration.millis(150)), Domain.make('Slow', {}))
 	const { port } = await webSocketServer(t, (socket) =>
 		socket.on('message', (data) => {
 			const { op, input } = readCommand(Buffer.isBuffer(data) ? data.toString() : '')
@@ -314,10 +310,8 @@ await test('an update from before the reply cannot replace the newer value, and 
 			}
 		}),
 	)
-	const make = Effect.all([Domain.mount([watcher]), Session.supervise({ rpc: Remote, domains: [slow] })], {
-		discard: true,
-	})
-	const { instance, logs } = startModule(t, toCompanion({ config: ConfigValues, make }))
+	const layer = mounted(watcher, Remote.whileConnected([slow]))
+	const { instance, logs } = startModule(t, toCompanion({ config: ConfigValues, main: layer }))
 	await instance.init({ port }, true)
 	await until(() => seen[2].at(-1) === true)
 	assert.deepEqual(seen[1], [undefined, true])

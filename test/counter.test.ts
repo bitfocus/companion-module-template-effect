@@ -8,7 +8,8 @@ import { counter } from '../src/domains/counter.ts'
 import { Json } from '../src/module-api/json.ts'
 import { ModuleContext } from '../src/module-api/module-context.ts'
 import { makeSettings, makeSettingsState } from '../src/module-api/settings.ts'
-import { Domain, Send, type ActionDefinitions } from '../src/module-api/index.ts'
+import { Send, type ActionDefinitions } from '../src/module-api/index.ts'
+import { mount } from '../src/module-api/domain.ts'
 import { DefaultSend } from '../src/module-api/send.ts'
 import { testApi, testModule, testSettings, withDomains } from './api.ts'
 
@@ -27,7 +28,7 @@ const mountCounter = Effect.gen(function* () {
 		Effect.provideService(ModuleContext, testModule()),
 		Effect.provideService(ConfigValues, settings),
 	)
-	yield* Domain.mount([Effect.succeed(domain)])
+	yield* mount([Effect.succeed(domain)])
 	return { actions: domain.actions, settings }
 }).pipe(withDomains)
 

@@ -1,7 +1,7 @@
 import { Effect, Option, Schema, Stream } from 'effect'
 import { Color } from '../colors.ts'
 import { SourceId } from '../config.ts'
-import { Field, domain, feedback } from '../module-api/index.ts'
+import { Domain, Feedback, Field } from '../module-api/index.ts'
 import { RemoteSession, Tally } from '../remote-session.ts'
 
 const TallyOptions = Schema.Struct({
@@ -21,15 +21,11 @@ export const tally = Effect.gen(function* () {
 		}
 	})
 
-	return domain({
-		name: 'Tally',
-		feedbacks: {
-			sourceLive: feedback({
-				name: 'Source is live',
-				options: TallyOptions,
-				style: { bgcolor: Color.red, color: Color.white },
-				when: ({ source }) => watch(source).pipe(Stream.map(Option.exists(({ live }) => live))),
-			}),
-		},
+	const SourceLive = Feedback.make('sourceLive', {
+		name: 'Source is live',
+		options: TallyOptions,
+		style: { bgcolor: Color.red, color: Color.white },
+		when: ({ source }) => watch(source).pipe(Stream.map(Option.exists(({ live }) => live))),
 	})
+	return Domain.make('Tally', { feedbacks: [SourceLive] })
 })

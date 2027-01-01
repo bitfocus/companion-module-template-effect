@@ -2,23 +2,14 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
-import { Deferred, Duration, Effect, Redacted, Schema, SchemaTransformation, Stream } from 'effect'
+import { Deferred, Duration, Effect, Layer, Redacted, Schema, SchemaTransformation, Stream } from 'effect'
 import { WebSocketServer, type WebSocket } from 'ws'
-import {
-	ConnectionError,
-	Domain,
-	Field,
-	Module,
-	Rpc,
-	Session,
-	Status,
-	Transport,
-	domain,
-} from '../src/module-api/index.ts'
+import { ConnectionError, Domain, Field, Module, Session, Status, Transport } from '../src/module-api/index.ts'
 import { webSocketTransport } from '../src/module-api/connection.ts'
 import type { ModuleContext } from '../src/module-api/module-context.ts'
 import { messageSplitter } from '../src/module-api/tcp.ts'
 import { toCompanion, type Runtime } from '../src/module-api/instance.ts'
+import { mounted } from './api.ts'
 import { startModule, tcpServer, until, webSocketServer } from './harness.ts'
 
 const LoginResult = Schema.Struct({ login: Schema.Boolean })
@@ -43,10 +34,10 @@ const protocol = {
 	incoming: Schema.Union([LoginResult, Reply, Level]),
 	outgoing: Command,
 }
-class Mixer extends Rpc.Session<Mixer>()('test/Mixer', protocol) {}
+class Mixer extends Session.Service<Mixer>()('test/Mixer', protocol) {}
 
-type Make = Effect.Effect<void, never, Runtime | (typeof ConfigValues)['Identifier']>
-const start = (t: TestContext, make: Make) => startModule(t, toCompanion({ config: ConfigValues, make }))
+type Live = Layer.Layer<never, never, Runtime | (typeof ConfigValues)['Identifier']>
+const start = (t: TestContext, layer: Live) => startModule(t, toCompanion({ config: ConfigValues, main: layer }))
 
 const listenTo = (socket: WebSocket, handle: (command: typeof Command.Type) => void) =>
 	socket.on('message', (data) =>
@@ -68,7 +59,7 @@ await test('a login runs before the session, and messages that arrive with the r
 	const firmware: string[] = []
 	// What another domain would see while the login is still running.
 	let sendEarly: Effect.Effect<string, never, ModuleContext> = Effect.succeed('')
-	class Guarded extends Rpc.Session<Guarded>()('test/Guarded', {
+	class Guarded extends Session.Service<Guarded>()('test/Guarded', {
 		...protocol,
 		dependsOn: ConfigValues.read(({ password }) => password),
 		login: Effect.fn('Test.login')(function* (session) {
@@ -86,16 +77,14 @@ await test('a login runs before the session, and messages that arrive with the r
 	)
 	const note = (name: string) =>
 		Stream.runForEach(({ level }: typeof Level.Type) => Effect.sync(() => levels.push(name + level)))
-	const always = domain({ name: 'Always', reactions: [Guarded.receive(Level).pipe(note('always '))] })
+	const always = Domain.make('Always', { reactions: [Guarded.receive(Level).pipe(note('always '))] })
 	const during = Effect.gen(function* () {
 		const session = yield* Guarded
 		firmware.push(session.login.firmware)
-		return domain({ name: 'During', reactions: [session.receive(Level).pipe(note('session '))] })
+		return Domain.make('During', { reactions: [session.receive(Level).pipe(note('session '))] })
 	})
-	const make = Effect.all([Domain.mount([always]), Session.supervise({ rpc: Guarded, domains: [during] })], {
-		discard: true,
-	})
-	const { instance, statuses } = start(t, make)
+	const layer = mounted(always, Guarded.whileConnected([during]))
+	const { instance, statuses } = start(t, layer)
 	await instance.init({ port }, true, { password: 'secret' })
 	await until(() => levels.length === 4)
 	assert.deepEqual(levels.toSorted(), ['always 1', 'always 2', 'session 1', 'session 2'])
@@ -117,7 +106,7 @@ await test('a rejected login stops retrying and reports an authentication failur
 		connections++
 		listenTo(socket, () => socket.send('{"login":false}'))
 	})
-	class Denied extends Rpc.Session<Denied>()('test/Denied', {
+	class Denied extends Session.Service<Denied>()('test/Denied', {
 		...protocol,
 		login: Effect.fn('Test.login')(function* (session) {
 			yield* session.send({ op: 'login' })
@@ -127,8 +116,8 @@ await test('a rejected login stops retrying and reports an authentication failur
 		}),
 	}) {}
 	const early = Effect.sync(() => assert.fail('Started without a login'))
-	const make = Session.supervise({ rpc: Denied, domains: [early] })
-	const { instance, statuses } = start(t, make)
+	const layer = mounted(Denied.whileConnected([early]))
+	const { instance, statuses } = start(t, layer)
 	await instance.init({ port }, true)
 	await until(() => statuses.length === 2)
 	await wait(800)
@@ -170,12 +159,11 @@ await test('requests match replies by ID, keep their order without one, and fail
 		yield* Deferred.succeed(done, undefined)
 	}).pipe(Effect.catchCause((cause) => Effect.logError('Failed', cause)))
 	// Started once, by a domain that outlives the session.
-	const connected = domain({
-		name: 'Exercise',
+	const connected = Domain.make('Exercise', {
 		reactions: [Mixer.receive(Level).pipe(Stream.take(1), Stream.runDrain, Effect.andThen(exercise))],
 	})
-	const make = Effect.all([Domain.mount([connected]), Session.supervise({ rpc: Mixer })], { discard: true })
-	const { instance } = start(t, make)
+	const layer = mounted(connected, Mixer.whileConnected())
+	const { instance } = start(t, layer)
 	await instance.init({ port }, true)
 	await Effect.runPromise(Deferred.await(done).pipe(Effect.timeout(Duration.seconds(3))))
 	assert.deepEqual(results, [
@@ -200,15 +188,14 @@ await test('a domain can ask for the state of the session while it starts', asyn
 		const session = yield* Mixer
 		const { value } = yield* session.request({ op: 'state' }, { reply: Reply }).pipe(Effect.orDie)
 		events.push(value)
-		return domain({
-			name: 'Loading',
+		return Domain.make('Loading', {
 			reactions: [
 				session.receive(Level).pipe(Stream.runForEach(({ level }) => Effect.sync(() => events.push(level)))),
 			],
 		})
 	})
-	const make = Session.supervise({ rpc: Mixer, domains: [loading] })
-	const { instance } = start(t, make)
+	const layer = mounted(Mixer.whileConnected([loading]))
+	const { instance } = start(t, layer)
 	await instance.init({ port }, true)
 	await until(() => events.length === 2)
 	assert.deepEqual(events, ['ready', 5])
@@ -222,15 +209,14 @@ await test('a stuck subscriber loses its oldest messages without stopping the ot
 		}
 	})
 	const seen: number[] = []
-	const both = domain({
-		name: 'Both',
+	const both = Domain.make('Both', {
 		reactions: [
 			Mixer.receive(Level).pipe(Stream.runForEach(() => Effect.never)),
 			Mixer.receive(Level).pipe(Stream.runForEach(({ level }) => Effect.sync(() => seen.push(level)))),
 		],
 	})
-	const make = Effect.all([Domain.mount([both]), Session.supervise({ rpc: Mixer })], { discard: true })
-	const { instance, logs } = start(t, make)
+	const layer = mounted(both, Mixer.whileConnected())
+	const { instance, logs } = start(t, layer)
 	await instance.init({ port }, true)
 	await until(() => seen.length === total)
 	assert.deepEqual(
@@ -259,7 +245,7 @@ await test('a refused WebSocket login is an authentication failure, and headers 
 	})
 	const address = server.address()
 	assert.ok(address && typeof address === 'object')
-	class Bearer extends Rpc.Session<Bearer>()('test/Bearer', {
+	class Bearer extends Session.Service<Bearer>()('test/Bearer', {
 		...protocol,
 		connect: ConfigValues.read(({ port, password }) =>
 			Transport.webSocket({
@@ -268,8 +254,8 @@ await test('a refused WebSocket login is an authentication failure, and headers 
 			}),
 		),
 	}) {}
-	const make = Session.supervise({ rpc: Bearer })
-	const { instance, statuses } = start(t, make)
+	const layer = mounted(Bearer.whileConnected())
+	const { instance, statuses } = start(t, layer)
 	await instance.init({ port: address.port }, true, { password: 'wrong' })
 	await until(() => statuses.length === 2)
 	await wait(800)
@@ -283,14 +269,14 @@ await test('a refused WebSocket login is an authentication failure, and headers 
 await test('a WebSocket that stops answering pings is reported as lost', async (t) => {
 	const peers: WebSocket[] = []
 	const { port } = await webSocketServer(t, (socket) => peers.push(socket))
-	class Pinged extends Rpc.Session<Pinged>()('test/Pinged', {
+	class Pinged extends Session.Service<Pinged>()('test/Pinged', {
 		...protocol,
 		connect: ConfigValues.read((config) =>
 			webSocketTransport(`ws://127.0.0.1:${config.port}`, Duration.millis(300)),
 		),
 	}) {}
-	const make = Session.supervise({ rpc: Pinged })
-	const { instance, statuses } = start(t, make)
+	const layer = mounted(Pinged.whileConnected())
+	const { instance, statuses } = start(t, layer)
 	await instance.init({ port }, true)
 	await until(() => statuses.at(-1)?.[0] === Status.Ok)
 	await wait(1000)
@@ -318,7 +304,7 @@ const Volume = Schema.String.check(Schema.isPattern(/^VOL \d+$/)).pipe(
 	),
 )
 const Pong = Schema.Literal('PONG')
-class Amplifier extends Rpc.Session<Amplifier>()('test/Amplifier', {
+class Amplifier extends Session.Service<Amplifier>()('test/Amplifier', {
 	connect: ConfigValues.read(({ port }) => Transport.tcp({ host: '127.0.0.1', port })),
 	format: 'text',
 	incoming: Schema.Union([Volume, Pong]),
@@ -344,19 +330,16 @@ await test('a line-based TCP device works, and a missing heartbeat reconnects', 
 		})
 	})
 	const volumes: number[] = []
-	const following = domain({
-		name: 'Following',
+	const following = Domain.make('Following', {
 		reactions: [
 			Amplifier.receive(Schema.toType(Volume)).pipe(
 				Stream.runForEach(({ volume }) => Effect.sync(() => volumes.push(volume))),
 			),
 		],
 	})
-	const setting = domain({ name: 'Setting', reactions: [Amplifier.send('SET 7')] })
-	const make = Effect.all([Domain.mount([following]), Session.supervise({ rpc: Amplifier, domains: [setting] })], {
-		discard: true,
-	})
-	const { instance, statuses, logs } = start(t, make)
+	const setting = Domain.make('Setting', { reactions: [Amplifier.send('SET 7')] })
+	const layer = mounted(following, Amplifier.whileConnected([setting]))
+	const { instance, statuses, logs } = start(t, layer)
 	await instance.init({ port }, true)
 	await until(() => volumes.length === 3)
 	assert.deepEqual(volumes, [1, 2, 7])
@@ -370,8 +353,8 @@ await test('a line-based TCP device works, and a missing heartbeat reconnects', 
 })
 
 await test('a refused TCP connection says why and keeps retrying', async (t) => {
-	const make = Session.supervise({ rpc: Amplifier })
-	const { instance, statuses } = start(t, make)
+	const layer = mounted(Amplifier.whileConnected())
+	const { instance, statuses } = start(t, layer)
 	await instance.init({ port: 9 }, true)
 	await until(() => statuses.length >= 4)
 	assert.match(String(statuses[1][1]), /ECONNREFUSED/)
@@ -387,7 +370,7 @@ await test('a heartbeat that is answered like a request never takes its reply', 
 			void wait(op === 'ping' ? 30 : 5).then(() => socket.send(JSON.stringify({ login: op === 'change' })))
 		}),
 	)
-	class Plain extends Rpc.Session<Plain>()('test/Plain', {
+	class Plain extends Session.Service<Plain>()('test/Plain', {
 		...protocol,
 		heartbeat: { every: Duration.millis(50), command: { op: 'ping' }, reply: LoginResult },
 	}) {}
@@ -400,9 +383,9 @@ await test('a heartbeat that is answered like a request never takes its reply', 
 	)
 	const changer = Effect.gen(function* () {
 		yield* Plain
-		return domain({ name: 'Changer', reactions: [Effect.asVoid(change)] })
+		return Domain.make('Changer', { reactions: [Effect.asVoid(change)] })
 	})
-	const { instance, statuses } = start(t, Session.supervise({ rpc: Plain, domains: [changer] }))
+	const { instance, statuses } = start(t, mounted(Plain.whileConnected([changer])))
 	await instance.init({ port }, true)
 	await until(() => answers.length === 31, 500)
 	assert.ok(answers.every(Boolean))
@@ -412,7 +395,7 @@ await test('a heartbeat that is answered like a request never takes its reply', 
 
 await test('a session domain hears the first message, however its streams are put together', async (t) => {
 	const { port } = await webSocketServer(t, (socket) => socket.send('{"level":1}'))
-	class Plain extends Rpc.Session<Plain>()('test/First', protocol) {}
+	class Plain extends Session.Service<Plain>()('test/First', protocol) {}
 	const seen: string[] = []
 	// Each of these starts listening in a fiber of its own, and some of them in one inside another.
 	const ways: Record<string, <A>(stream: Stream.Stream<A>) => Stream.Stream<A>> = {
@@ -429,14 +412,13 @@ await test('a session domain hears the first message, however its streams are pu
 		const session = yield* Plain
 		// The message is there before the domain is.
 		yield* Effect.sleep(Duration.millis(50))
-		return domain({
-			name: 'First',
+		return Domain.make('First', {
 			reactions: Object.entries(ways).map(([name, way]) =>
 				way(session.receive(Level)).pipe(Stream.runForEach(() => Effect.sync(() => seen.push(name)))),
 			),
 		})
 	})
-	const { instance } = start(t, Session.supervise({ rpc: Plain, domains: [first] }))
+	const { instance } = start(t, mounted(Plain.whileConnected([first])))
 	await instance.init({ port }, true)
 	await until(() => seen.length >= 1)
 	await wait(100)

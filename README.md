@@ -9,17 +9,19 @@
 Build a [Bitfocus Companion](https://bitfocus.io/companion) module with TypeScript and [Effect 4](https://effect.website). You describe what a button can do, and the template handles the connection, reconnects, validation and cleanup.
 
 ```ts
-export const discovery = domain({
-	name: 'Source discovery',
-	actions: {
-		requestSources: action({
+const RequestSources = Action.make('requestSources', {
+	name: 'Request sources',
+	run: () => RemoteSession.send({ command: 'requestSources' }),
+})
+export const discovery = Domain.make('Source discovery', {
+	actions: [RequestSources],
+	presets: [
+		Preset.make('requestSources', {
 			name: 'Request sources',
-			run: () => RemoteSession.send({ command: 'requestSources' }),
+			text: 'Request\nsources',
+			press: RequestSources.with(),
 		}),
-	},
-	presets: {
-		requestSources: { name: 'Request sources', text: 'Request\nsources', press: { id: 'requestSources' } },
-	},
+	],
 })
 ```
 
@@ -50,83 +52,95 @@ Set **Manual source count** to 4 to try the source selector offline. The [module
 
 [The Videohub example](examples/videohub/README.md) is a complete module for a real device. Delete `examples` when you do not need it.
 
-`main.ts` describes the whole module:
+`main.ts` lists what the module consists of:
 
 ```ts
-export const make = Effect.all(
-	[
+export default Module.make({
+	config: ConfigValues,
+	upgrades,
+	domains: [
 		// Always available, so buttons can be edited while the remote is offline.
-		Domain.mount([counter, sources, tally, discovery]),
-		// Starts with each session, and stops when it ends.
-		Session.supervise({ rpc: RemoteSession, domains: [saveInventory, activity] }),
+		counter,
+		sources,
+		tally,
+		discovery,
+		// Start with each connection, and stop when it ends.
+		RemoteSession.whileConnected([saveInventory, activity]),
 	],
-	{ discard: true },
-)
+})
+```
 
-export default Module.define({ config: ConfigValues, upgrades, make })
+When domains share a service, add its layer. A test can then replace it with a substitute. [The Videohub example](examples/videohub/src/main.ts) does this for the state of the hub:
+
+```ts
+layer: Layer.mergeAll(Hub.layer, Selection.layer),
+domains: [controls, Videohub.whileConnected([sync])],
 ```
 
 ## Domains
 
-A domain describes the controls of one topic with `domain({ … })`. If it needs services or state, it is an Effect that asks for them first:
+A domain describes the controls of one topic. If it needs services or state, it is an Effect that asks for them first:
 
 ```ts
 const State = Schema.Struct({ level: Schema.Int.annotate({ title: 'Light level' }) })
-const Level = Schema.Struct({ level: Field.integer({ label: 'Level', min: 0, max: 100, default: 100 }) })
+const LevelOptions = Schema.Struct({ level: Field.integer({ label: 'Level', min: 0, max: 100, default: 100 }) })
 
 export const lamp = Effect.gen(function* () {
-	const state = yield* variables(State)
+	const state = yield* Variables.make(State)
 	const set = (level: number) => state.update({ level })
 
-	return domain({
-		name: 'Lamp',
+	const Dim = Action.make('dim', { name: 'Set level', options: LevelOptions, run: ({ level }) => set(level) })
+	const Off = Action.make('off', { name: 'Turn off', run: () => set(0) })
+	const Lit = Feedback.make('lit', {
+		name: 'Lamp is on',
+		style: { bgcolor: Color.green },
+		when: state.changes('level').pipe(Stream.map(({ level }) => level > 0)),
+	})
+
+	return Domain.make('Lamp', {
 		variables: state,
-		actions: {
-			dim: action({ name: 'Set level', options: Level, run: ({ level }) => set(level) }),
-			off: action({ name: 'Turn off', run: () => set(0) }),
-		},
-		feedbacks: {
-			lit: feedback({
-				name: 'Lamp is on',
-				style: { bgcolor: Color.green },
-				when: state.changes('level').pipe(Stream.map(({ level }) => level > 0)),
+		actions: [Dim, Off],
+		feedbacks: [Lit],
+		presets: [
+			Preset.make('off', {
+				name: 'Turn off',
+				text: `Off\n${state.text('level')}`,
+				press: Off.with(),
+				when: Lit.with(),
 			}),
-		},
-		presets: {
-			off: { name: 'Turn off', text: `Off\n${state.text('level')}`, press: { id: 'off' }, when: { id: 'lit' } },
-		},
+		],
 		reactions: [set(0)],
 	})
 })
 ```
 
-| Part        | Purpose                                                                                                |
-| ----------- | ------------------------------------------------------------------------------------------------------ |
-| `action`    | `run` does something when a button is pressed                                                          |
-| `feedback`  | Changes the look of a button while `when` is true                                                      |
-| `value`     | Gives a button the latest value of `from`. It must match the `result` schema                           |
-| `options`   | The form fields of a control. Its input is validated and typed from the schema                         |
-| `presets`   | Ready-made buttons. `press` names an action, and `when` a `feedback`. See [Presets](#presets)          |
-| `reactions` | Effects that start with the domain, to set initial values or follow a stream. They stop when it closes |
+| Part            | Purpose                                                                                                |
+| --------------- | ------------------------------------------------------------------------------------------------------ |
+| `Action.make`   | `run` does something when a button is pressed                                                          |
+| `Feedback.make` | Changes the look of a button while `when` is true                                                      |
+| `Value.make`    | Gives a button the latest value of `from`. It must match the `result` schema                           |
+| `options`       | The form fields of a control. Its input is validated and typed from the schema                         |
+| `Preset.make`   | A ready-made button. See [Presets](#presets)                                                           |
+| `reactions`     | Effects that start with the domain, to set initial values or follow a stream. They stop when it closes |
 
-[The counter](src/domains/counter.ts) uses all of them.
+The first argument is the ID that Companion saves with each button, so never change it in a published module. [The counter](src/domains/counter.ts) uses all of these. List it under `domains` in `main.ts`, in the order people should see them.
 
 **When the device decides which controls exist,** build them with `Domain.dynamic(stream, build)`, as [the sources](src/domains/sources.ts) do. Keep state that has to survive a rebuild outside `build`. An action that is already running finishes, but it can no longer change variables.
 
 ### Presets
 
-A preset can do something for each gesture, and the types check that the actions exist and have the options they need:
+A preset uses the actions and feedbacks of its own domain. `with` chooses their options:
 
 ```ts
-level: {
+Preset.make('level', {
 	name: 'Light level',
 	group: 'Rotary encoders', // presets in the same group are listed together
 	text: `Level\n${state.text('level')}`,
-	press: { id: 'off' },
-	rotateLeft: { id: 'step', options: { by: -5 } },
-	rotateRight: { id: 'step', options: { by: 5 } },
-	when: { id: 'lit' },
-}
+	press: Off.with(),
+	rotateLeft: Step.with({ by: -5 }),
+	rotateRight: Step.with({ by: 5 }),
+	when: Lit.with(),
+})
 ```
 
 - Use `release` with `press` for a button that works only while somebody holds it.
@@ -134,10 +148,10 @@ level: {
 
 ## Feedbacks
 
-A feedback is a subscription to a value. `when` is a stream of true and false, and `from` in a `value` is a stream of values. With options, it is a function that starts a stream for each button:
+A feedback is a subscription to a value. `when` is a stream of true and false, and `from` in `Value.make` is a stream of values. With options, it is a function that starts a stream for each button:
 
 ```ts
-sourceSelected: feedback({
+const SourceSelected = Feedback.make('sourceSelected', {
 	name: 'Source selected',
 	options,
 	style: { bgcolor: Color.blue },
@@ -168,7 +182,7 @@ Any stream can drive it:
 
 - Companion hears only about the buttons whose result changed, after the variables that changed with them.
 - The stream stops when the button is removed or its domain closes. It starts again when somebody edits the options.
-- Until the first value arrives, a `feedback` is false and a `value` is null. A `PubSub` or plain messages have no current value, so a new button would wait for the next one. Keep such state in variables or a `LiveMap`, or fetch the first value with `Live.from`.
+- Until the first value arrives, a feedback is false and a value is null. A `PubSub` or plain messages have no current value, so a new button would wait for the next one. Keep such state in variables or a `LiveMap`, or fetch the first value with `Live.from`.
 - A stream that fails logs a warning, turns the button off and is started again with increasing delays.
 
 ### Fetch first, then follow
@@ -189,7 +203,7 @@ When both come from a session, use [`RemoteSession.subscription`](#follow-a-valu
 
 ## Variables
 
-`variables(schema)` creates typed variables. They remember their latest values, so they can also hold the state of the domain. Return them as `variables`, or Companion never sees them. `state.text('level')` shows one in the text of a preset, and `variableText('level')` one from another domain.
+`Variables.make(schema)` creates typed variables. They remember their latest values, so they can also hold the state of the domain. Return them as `variables`, or Companion never sees them. `state.text('level')` shows one in the text of a preset, and `Variables.text('level')` one from another domain.
 
 ```ts
 state.update({ level: 5 }) // some of the values
@@ -202,12 +216,12 @@ state.get // all values, once each has been set
 
 Reading always gives the latest value. Companion receives only what changed, in batches: the first change at once, and later ones at most every 50 ms. An action sends its changes before it finishes, so the next action on the same button sees them.
 
-Choose another strategy for a domain, or for the whole module with `send` in `Module.define`:
+Choose another strategy for a domain, or for the whole module with `send` in `Module.make`:
 
 ```ts
-variables(Meters, { send: Send.every(Duration.millis(200)) })
-variables(Fader, { send: Send.whenQuiet(Duration.millis(200)) }) // after a pause, or after 1 second at most
-variables(Steps, { send: Send.immediately }) // every change, for triggers that must not miss one
+Variables.make(Meters, { send: Send.every(Duration.millis(200)) })
+Variables.make(Fader, { send: Send.whenQuiet(Duration.millis(200)) }) // after a pause, or after 1 second at most
+Variables.make(Steps, { send: Send.immediately }) // every change, for triggers that must not miss one
 ```
 
 You can also write your own. A strategy is a function on the stream of changes, and each element it lets through sends everything that is waiting. This one sends mute at once and the rest at most every 100 ms:
@@ -246,18 +260,20 @@ A session is one connection to the remote. [src/remote-session.ts](src/remote-se
 
 ```ts
 // Where the remote is, what it can say, and what we can ask of it.
-export class RemoteSession extends Rpc.Session<RemoteSession>()('example/RemoteSession', {
+export class RemoteSession extends Session.Service<RemoteSession>()('example/RemoteSession', {
 	connect: ConfigValues.read(({ url }) => Option.map(url, Transport.webSocket)),
-	incoming: Schema.Union([Discovery, Increment]),
-	outgoing: Schema.Struct({ command: Schema.Literal('requestSources') }),
+	incoming: Schema.Union([Discovery, Increment, Tally]),
+	outgoing: Schema.Union([Schema.Struct({ command: Schema.Literal('requestSources') }), TallyCommand]),
 }) {}
 ```
 
-`Session.supervise` keeps it connected. It gives each new session to its domains, and closes them when the session ends.
+Add it to the domains of the module. `whileConnected` connects when the settings allow it, reconnects when needed, and runs these domains as long as each session lasts:
 
 ```ts
-Session.supervise({ rpc: RemoteSession, domains: [saveInventory, activity] })
+domains: [counter, RemoteSession.whileConnected([saveInventory, activity])],
 ```
+
+Without domains it only keeps the remote connected, so other domains can use it.
 
 ### Use the session
 
@@ -267,15 +283,15 @@ There are two ways, depending on how long something should live:
 // The whole domain belongs to a session. It starts and stops with it.
 export const levels = Effect.gen(function* () {
 	const session = yield* RemoteSession
-	return domain({ name: 'Levels', reactions: [Stream.runForEach(session.receive(Increment), show)] })
+	return Domain.make('Levels', { reactions: [Stream.runForEach(session.receive(Increment), show)] })
 })
 
 // The domain is always there. Only this action needs a session, and reports it when there is none.
 run: () => RemoteSession.send({ command: 'requestSources' })
 ```
 
-- **Prefer domains that are always there.** People can then edit their buttons while the remote is offline. Mount them with `Domain.mount`.
-- Give a domain to the supervisor when it means nothing without a connection. Mounting it anywhere else is a type error.
+- **Prefer domains that are always there.** People can then edit their buttons while the remote is offline. List them under `domains` in `main.ts`.
+- Give a domain to `whileConnected` when it means nothing without a connection. Listing it anywhere else is a type error.
 - `session.address` tells where it is connected, and `session.login` what the login returned.
 - `RemoteSession.receive` follows messages across reconnects. `session.receive` ends with the session.
 - Commands are sent in order and never replayed on a new connection. They fail with `ConnectionError` while offline.
@@ -295,9 +311,9 @@ Handle messages quickly, because a slow subscriber slows the remote down for eve
 Many remotes report a value only after you subscribe to it, and you have to fetch the current one yourself. [The tally](src/domains/tally.ts) describes that once for every source:
 
 ```ts
-const watch =
-	yield *
-	RemoteSession.subscription((session, source: SourceId) => {
+// The remote only reports the sources that somebody is watching.
+export const tally = Effect.gen(function* () {
+	const watch = yield* RemoteSession.subscription((session, source: SourceId) => {
 		const matching = (tally: Tally) => tally.source === source
 		return {
 			subscribe: session.send({ command: 'watchTally', source }),
@@ -307,13 +323,18 @@ const watch =
 			unsubscribe: session.send({ command: 'unwatchTally', source }),
 		}
 	})
+
+	const SourceLive = Feedback.make('sourceLive', {
+		name: 'Source is live',
+		options: TallyOptions,
+		style: { bgcolor: Color.red, color: Color.white },
+		when: ({ source }) => watch(source).pipe(Stream.map(Option.exists(({ live }) => live))),
+	})
+	return Domain.make('Tally', { feedbacks: [SourceLive] })
+})
 ```
 
-`watch(source)` is then a stream for a feedback:
-
-```ts
-when: ({ source }) => watch(source).pipe(Stream.map(Option.exists(({ live }) => live)))
-```
+`watch(source)` is then a stream of the latest tally, or `None`:
 
 - It is `None` until the value is known, and again while the remote is offline.
 - It subscribes and fetches again after every reconnect.
@@ -340,7 +361,7 @@ when: ({ source }) => watch(source).pipe(Stream.map(Option.exists(({ live }) => 
 Add `login`. No domain can use the session before it succeeds, and its result becomes `session.login`.
 
 ```ts
-class Mixer extends Rpc.Session<Mixer>()('example/Mixer', {
+class Mixer extends Session.Service<Mixer>()('example/Mixer', {
 	connect: ConfigValues.read(({ url }) => Option.map(url, Transport.webSocket)),
 	incoming: LoginResult,
 	outgoing: Login,
@@ -374,13 +395,12 @@ Companion shows the most severe status that is set. The connection and the setti
 ```ts
 export const signal = Effect.gen(function* () {
 	const lowSignal = yield* ModuleStatus.create(Status.UnknownWarning)
-	return domain({
-		name: 'Signal',
-		actions: {
-			warn: action({ name: 'Report low signal', run: () => lowSignal.set('Input 3 has no signal') }),
-			dismiss: action({ name: 'Dismiss warning', run: () => lowSignal.clear }),
-		},
+	const Warn = Action.make('warn', {
+		name: 'Report low signal',
+		run: () => lowSignal.set('Input 3 has no signal'),
 	})
+	const Dismiss = Action.make('dismiss', { name: 'Dismiss warning', run: () => lowSignal.clear })
+	return Domain.make('Signal', { actions: [Warn, Dismiss] })
 })
 ```
 

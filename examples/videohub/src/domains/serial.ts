@@ -1,5 +1,5 @@
 import { Effect, Option, Schema, Stream } from 'effect'
-import { action, domain, feedback } from '../../../../src/module-api/index.ts'
+import { Action, Domain, Feedback, Preset } from '../../../../src/module-api/index.ts'
 import { Color } from '../colors.ts'
 import { commands } from '../hub/commands.ts'
 import type { Ports, SerialId } from '../config.ts'
@@ -39,69 +39,55 @@ export const serial = Effect.fn('Serial')(function* (ports: Ports) {
 		locks,
 	}))
 
-	return domain({
-		name: 'Serial ports',
+	const Rename = Action.make('rename_serial', {
+		name: 'Serial: Rename port',
+		options: Schema.Struct({ serial: portField('Serial Port', serials), label: labelField('Serial name') }),
+		run: ({ serial, label }) => renameSerial(serial, label),
+	})
+	const Route = Action.make('route_serial', {
+		name: 'Serial: Route port',
+		options: Schema.Struct({
+			source: portField('Source', serials),
+			destination: portField('Destination', serials),
+			ignore_lock: ignoreLock,
+		}),
+		run: ({ source, destination, ignore_lock }) => routeSerial(destination, source, ignore_lock),
+	})
+	const ChangeLock = Action.make('lock_serial', {
+		name: 'Lock: Change serial port lock state',
+		options: Schema.Struct({ serial: portField('Port', serials), ...lockFields }),
+		run: ({ serial, lock_state, ignore_lock }) =>
+			Effect.flatMap(parseLockState(lock_state), (change) => lockSerial(serial, change, ignore_lock)),
+	})
+	const Routed = Feedback.make('serial_bg', {
+		name: 'Serial: Destination has specific source routed',
+		options: Schema.Struct({ input: portField('Source', serials), output: portField('Destination', serials) }),
+		style: { bgcolor: Color.yellow, color: Color.black },
+		when: ({ input, output }) => serial.routes.follow(output).pipe(Stream.map(Option.contains(input))),
+	})
+	const Locked = Feedback.make('lock_serial', {
+		name: 'Lock: If serial port is locked',
+		options: Schema.Struct({ serial: portField('Port', serials) }),
+		style: { bgcolor: Color.red, color: Color.white },
+		when: ({ serial: port }) => serial.locks.follow(port).pipe(Stream.map(Option.exists(isLocked))),
+	})
+
+	return Domain.make('Serial ports', {
 		variables: labels.variables,
-		actions: {
-			rename_serial: action({
-				name: 'Serial: Rename port',
-				options: Schema.Struct({
-					serial: portField('Serial Port', serials),
-					label: labelField('Serial name'),
-				}),
-				run: ({ serial, label }) => renameSerial(serial, label),
-			}),
-			route_serial: action({
-				name: 'Serial: Route port',
-				options: Schema.Struct({
-					source: portField('Source', serials),
-					destination: portField('Destination', serials),
-					ignore_lock: ignoreLock,
-				}),
-				run: ({ source, destination, ignore_lock }) => routeSerial(destination, source, ignore_lock),
-			}),
-			lock_serial: action({
-				name: 'Lock: Change serial port lock state',
-				options: Schema.Struct({ serial: portField('Port', serials), ...lockFields }),
-				run: ({ serial, lock_state, ignore_lock }) =>
-					Effect.flatMap(parseLockState(lock_state), (change) => lockSerial(serial, change, ignore_lock)),
-			}),
-		},
-		feedbacks: {
-			serial_bg: feedback({
-				name: 'Serial: Destination has specific source routed',
-				options: Schema.Struct({
-					input: portField('Source', serials),
-					output: portField('Destination', serials),
-				}),
-				style: { bgcolor: Color.yellow, color: Color.black },
-				when: ({ input, output }) => serial.routes.follow(output).pipe(Stream.map(Option.contains(input))),
-			}),
-			lock_serial: feedback({
-				name: 'Lock: If serial port is locked',
-				options: Schema.Struct({ serial: portField('Port', serials) }),
-				style: { bgcolor: Color.red, color: Color.white },
-				when: ({ serial: port }) => serial.locks.follow(port).pipe(Stream.map(Option.exists(isLocked))),
-			}),
-		},
-		presets: Object.fromEntries(
-			serials.flatMap((output) =>
-				serials
-					.filter(({ id }) => id !== output.id)
-					.map((input) => [
-						`route_serial_${output.id}_${input.id}`,
-						{
-							name: `${input.label} to ${output.label}`,
-							group: `To ${output.id}: ${output.label}`,
-							text: labels.variables.text(`serial_${input.id}`),
-							press: {
-								id: 'route_serial' as const,
-								options: { source: input.id, destination: output.id, ignore_lock: false },
-							},
-							when: { id: 'serial_bg' as const, options: { input: input.id, output: output.id } },
-						},
-					]),
-			),
+		actions: [Rename, Route, ChangeLock],
+		feedbacks: [Routed, Locked],
+		presets: serials.flatMap((output) =>
+			serials
+				.filter(({ id }) => id !== output.id)
+				.map((input) =>
+					Preset.make(`route_serial_${output.id}_${input.id}`, {
+						name: `${input.label} to ${output.label}`,
+						group: `To ${output.id}: ${output.label}`,
+						text: labels.variables.text(`serial_${input.id}`),
+						press: Route.with({ source: input.id, destination: output.id, ignore_lock: false }),
+						when: Routed.with({ input: input.id, output: output.id }),
+					}),
+				),
 		),
 		reactions: [shown.pipe(Stream.runForEach(labels.show))],
 	})

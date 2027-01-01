@@ -1,5 +1,5 @@
 import { Option, Schema } from 'effect'
-import { Rpc, Transport } from './module-api/index.ts'
+import { Session, Transport } from './module-api/index.ts'
 import { ConfigValues, Discovery, SourceId, amountRange } from './config.ts'
 
 export const Increment = Schema.Struct({
@@ -15,7 +15,7 @@ const TallyCommand = Schema.Struct({
 })
 
 // Where the remote is, what it can say, and what we can ask of it.
-export class RemoteSession extends Rpc.Session<RemoteSession>()('example/RemoteSession', {
+export class RemoteSession extends Session.Service<RemoteSession>()('example/RemoteSession', {
 	connect: ConfigValues.read(({ url }) => Option.map(url, Transport.webSocket)),
 	incoming: Schema.Union([Discovery, Increment, Tally]),
 	outgoing: Schema.Union([Schema.Struct({ command: Schema.Literal('requestSources') }), TallyCommand]),

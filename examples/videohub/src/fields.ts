@@ -1,5 +1,5 @@
 import { Effect, Schema } from 'effect'
-import { Field, variables } from '../../../src/module-api/index.ts'
+import { Field, Variables } from '../../../src/module-api/index.ts'
 import type { LockChange } from './hub/commands.ts'
 import type { Port } from './config.ts'
 import { Problem } from './problem.ts'
@@ -78,6 +78,6 @@ export const portVariables = Effect.fn('portVariables')(function* <Id, State>(
 ) {
 	const each = <A>(build: (column: Column<Id, State>, id: Id) => A) =>
 		Object.fromEntries(columns.flatMap((column) => ports.map(({ id }) => [column.key(id), build(column, id)])))
-	const state = yield* variables(Schema.Struct(each(({ title }, id) => Shown.annotate({ title: title(id) }))))
+	const state = yield* Variables.make(Schema.Struct(each(({ title }, id) => Shown.annotate({ title: title(id) }))))
 	return { variables: state, show: (current: State) => state.publish(each(({ show }, id) => show(current, id))) }
 })

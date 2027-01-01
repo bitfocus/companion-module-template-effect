@@ -2,29 +2,18 @@ export { Module, toCompanion } from './instance.ts'
 export { ModuleApi, Status } from './module-api.ts'
 export { ModuleStatus, type StatusItem, type StatusTracker } from './module-status.ts'
 export { Field } from './fields.ts'
-export {
-	Domain,
-	domain,
-	action,
-	feedback,
-	value,
-	type Action,
-	type DomainValue,
-	type Feedback,
-	type Value,
-} from './domain.ts'
-export { variables, variableText, type Variables } from './domain-variables.ts'
+export { Action, Feedback, Preset, Value } from './controls.ts'
+export { Domain } from './domain.ts'
+export { Variables } from './domain-variables.ts'
 export { Live } from './live.ts'
 export { LiveMap } from './live-map.ts'
 export { Send, type SendStrategy } from './send.ts'
 export type { Definitions, Reaction } from './domain-registry.ts'
 export { Upgrade, UpgradeInput } from './upgrades.ts'
 export { Transport, type WebSocketTarget } from './connection.ts'
-export { Session } from './session.ts'
 export { ConnectionError } from './connection-error.ts'
 export type { TcpTarget } from './tcp.ts'
-export { Rpc, type LoginSession, type RemoteValue, type RpcSession } from './rpc.ts'
-export type { HostHooks } from './module-base.ts'
+export { Session, type LiveSession, type LoginSession, type RemoteValue } from './session-service.ts'
 export { ActionContext, type ActionDefinition, type FeedbackDefinition } from './callbacks.ts'
 export type { ModuleCommands, RecordedAction, ActionDefinitions, FeedbackDefinitions } from './module-api.ts'
 export { Network, NetworkError, NetworkEvent } from './network.ts'

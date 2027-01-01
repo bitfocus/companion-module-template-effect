@@ -2,20 +2,22 @@ import { Effect, Option, Record, Schema, Stream, SubscriptionRef } from 'effect'
 import { Color } from '../colors.ts'
 import { ConfigValues, Discovery, sourceChoices, type Source } from '../config.ts'
 import { RemoteSession } from '../remote-session.ts'
-import { Domain, Field, domain, action, feedback, variables } from '../module-api/index.ts'
+import { Action, Domain, Feedback, Field, Preset, Variables } from '../module-api/index.ts'
 
 // Needs a session only when it is pressed. Offline, that logs that the remote is disconnected.
-export const discovery = domain({
-	name: 'Source discovery',
-	actions: {
-		requestSources: action({
+const RequestSources = Action.make('requestSources', {
+	name: 'Request sources',
+	run: () => RemoteSession.send({ command: 'requestSources' }),
+})
+export const discovery = Domain.make('Source discovery', {
+	actions: [RequestSources],
+	presets: [
+		Preset.make('requestSources', {
 			name: 'Request sources',
-			run: () => RemoteSession.send({ command: 'requestSources' }),
+			text: 'Request\nsources',
+			press: RequestSources.with(),
 		}),
-	},
-	presets: {
-		requestSources: { name: 'Request sources', text: 'Request\nsources', press: { id: 'requestSources' } },
-	},
+	],
 })
 
 // Runs once per session, because an inventory belongs to the address that sent it.
@@ -29,8 +31,7 @@ export const saveInventory = Effect.gen(function* () {
 				? { ...current, detected: { url: session.address, device: inventory } }
 				: current,
 		)
-	return domain({
-		name: 'Save inventory',
+	return Domain.make('Save inventory', {
 		reactions: [
 			session
 				.receive(Discovery)
@@ -55,7 +56,7 @@ function controls(choices: readonly Source[], selected: SubscriptionRef.Subscrip
 		Record.set(labels, 'selectedSource', Schema.String.annotate({ title: 'Selected source' })),
 	)
 	return Effect.gen(function* () {
-		const state = yield* variables(Labels)
+		const state = yield* Variables.make(Labels)
 		const show = Effect.gen(function* () {
 			const current = yield* SubscriptionRef.get(selected)
 			const active = choices.find(({ id }) => Option.contains(current, id))
@@ -71,27 +72,26 @@ function controls(choices: readonly Source[], selected: SubscriptionRef.Subscrip
 			}
 		}, Effect.uninterruptible)
 
-		return domain({
-			name: 'Sources',
+		const SelectSource = Action.make('selectSource', { name: 'Select source', options, run: select })
+		const SourceSelected = Feedback.make('sourceSelected', {
+			name: 'Source selected',
+			options,
+			style: { bgcolor: Color.blue },
+			when: ({ source }) => SubscriptionRef.changes(selected).pipe(Stream.map(Option.contains(source))),
+		})
+
+		return Domain.make('Sources', {
 			variables: state,
-			actions: { selectSource: action({ name: 'Select source', options, run: select }) },
-			feedbacks: {
-				sourceSelected: feedback({
-					name: 'Source selected',
-					options,
-					style: { bgcolor: Color.blue },
-					when: ({ source }) => SubscriptionRef.changes(selected).pipe(Stream.map(Option.contains(source))),
-				}),
-			},
-			presets: Record.fromIterableWith(choices, (source) => [
-				`select_${source.id}`,
-				{
+			actions: [SelectSource],
+			feedbacks: [SourceSelected],
+			presets: choices.map((source) =>
+				Preset.make(`select_${source.id}`, {
 					name: source.label,
 					text: state.text(sourceKey(source)),
-					press: { id: 'selectSource' as const, options: { source: source.id } },
-					when: { id: 'sourceSelected' as const, options: { source: source.id } },
-				},
-			]),
+					press: SelectSource.with({ source: source.id }),
+					when: SourceSelected.with({ source: source.id }),
+				}),
+			),
 			reactions: [show],
 		})
 	})

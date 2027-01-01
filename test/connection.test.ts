@@ -1,4 +1,5 @@
 import type { ActionDefinitions, FeedbackDefinitions, PresetDefinitions } from '../src/module-api/index.ts'
+import { mount } from '../src/module-api/domain.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Deferred, Duration, Effect, Fiber, Layer, Option, Schema, Stream, SubscriptionRef } from 'effect'
@@ -10,20 +11,10 @@ import { saveInventory } from '../src/domains/sources.ts'
 import { makeSettings, makeSettingsState } from '../src/module-api/settings.ts'
 import definition from '../src/main.ts'
 import { ModuleBase } from '../src/module-api/module-base.ts'
-import {
-	Domain,
-	ConnectionError,
-	ModuleStatus,
-	Rpc,
-	Session,
-	Status,
-	Transport,
-	action,
-	domain,
-} from '../src/module-api/index.ts'
+import { Domain, ConnectionError, ModuleStatus, Session, Status, Transport, Action } from '../src/module-api/index.ts'
 import { ModuleContext } from '../src/module-api/module-context.ts'
-import { makeSupervisor, superviseAttempt, type Attempt } from '../src/module-api/session.ts'
-import { testApi, testModule, testSession, withDomains } from './api.ts'
+import { makeSupervisor, whileConnected, superviseAttempt, type Attempt } from '../src/module-api/session.ts'
+import { mounted, testApi, testModule, testSession, withDomains } from './api.ts'
 
 // Messages cross a few fibers on their way to a domain.
 // Variables are sent at most every 50 ms.
@@ -153,7 +144,7 @@ await test('commands use the current session of their own client and are never r
 	})
 	const tick = TestClock.adjust(Duration.millis(1))
 	let url = 'ws://one'
-	class Numbers extends Rpc.Session<Numbers>()('test/Numbers', {
+	class Numbers extends Session.Service<Numbers>()('test/Numbers', {
 		connect: Effect.sync(() => Transport.webSocket(url)),
 		incoming: Schema.String,
 		outgoing: Schema.Struct({ value: Schema.Int }),
@@ -213,7 +204,7 @@ await test('closing a session fails blocked and queued writes without sending th
 	const transport = Layer.succeed(Socket.WebSocketConstructor, () => socket)
 	const tick = TestClock.adjust(Duration.millis(1))
 	const program = Effect.gen(function* () {
-		class Texts extends Rpc.Session<Texts>()('test/Texts', {
+		class Texts extends Session.Service<Texts>()('test/Texts', {
 			connect: Effect.succeed(Transport.webSocket('ws://one')),
 			incoming: Schema.String,
 			outgoing: Schema.String,
@@ -305,7 +296,7 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 		sockets.push(client)
 		return client
 	})
-	const live = ModuleBase.layer(definition.config, definition.make).pipe(Layer.provideMerge(Layer.merge(api, socket)))
+	const live = ModuleBase.layer(definition.config, definition.main).pipe(Layer.provideMerge(Layer.merge(api, socket)))
 	const config = { url: 'ws://localhost:8080' }
 	const program = Effect.gen(function* () {
 		const { configure } = yield* ModuleBase
@@ -386,8 +377,8 @@ await test('mounted connections reuse live sessions and retry terminal failures 
 	const closed: string[] = []
 	const live = ModuleBase.layer(
 		ConfigValues,
-		Session.supervise({
-			rpc: {
+		mounted(
+			whileConnected({
 				tag: RemoteSession.tag,
 				attempt: ConfigValues.read(({ url }) =>
 					Option.map(url, (address) => ({
@@ -402,8 +393,8 @@ await test('mounted connections reuse live sessions and retry terminal failures 
 						}),
 					})),
 				),
-			},
-		}),
+			}),
+		),
 	).pipe(Layer.provideMerge(runtime([])))
 	const program = Effect.gen(function* () {
 		const { configure } = yield* ModuleBase
@@ -432,7 +423,7 @@ await test('mounted connections reuse live sessions and retry terminal failures 
 
 await test('a session restarts when something it depends on changes, even at the same address', async () => {
 	const passwords: number[] = []
-	class Guarded extends Rpc.Session<Guarded>()('test/Guarded', {
+	class Guarded extends Session.Service<Guarded>()('test/Guarded', {
 		connect: ConfigValues.read(({ url }) => Option.map(url, silentTransport)),
 		// The target stands in for a password.
 		login: () =>
@@ -443,9 +434,7 @@ await test('a session restarts when something it depends on changes, even at the
 		incoming: Schema.String,
 		outgoing: Schema.String,
 	}) {}
-	const live = ModuleBase.layer(ConfigValues, Session.supervise({ rpc: Guarded })).pipe(
-		Layer.provideMerge(runtime([])),
-	)
+	const live = ModuleBase.layer(ConfigValues, mounted(Guarded.whileConnected())).pipe(Layer.provideMerge(runtime([])))
 	const program = Effect.gen(function* () {
 		const { configure } = yield* ModuleBase
 		const url = 'ws://one'
@@ -510,7 +499,7 @@ await test('discovery updates only the affected definitions and keeps source IDs
 			},
 		},
 	)
-	const live = ModuleBase.layer(definition.config, definition.make).pipe(
+	const live = ModuleBase.layer(definition.config, definition.main).pipe(
 		Layer.provideMerge(Layer.merge(api, transport)),
 	)
 	const tick = settle
@@ -640,9 +629,8 @@ await test('a discovery-only module can wait for its first inventory and retire 
 	const published: string[][] = []
 	const device = Domain.dynamic(SubscriptionRef.changes(inventory), (names) =>
 		names.map((name) =>
-			domain({
-				name,
-				actions: { [name]: action({ name, run: () => Effect.void }) },
+			Domain.make(name, {
+				actions: [Action.make(name, { name, run: () => Effect.void })],
 				reactions: [
 					SubscriptionRef.changes(levels).pipe(
 						Stream.runForEach((level) =>
@@ -670,7 +658,7 @@ await test('a discovery-only module can wait for its first inventory and retire 
 		setPresetDefinitions: () => Effect.void,
 	})
 	const program = Effect.gen(function* () {
-		yield* Domain.mount([device])
+		yield* mount([device])
 		yield* TestClock.adjust(Duration.millis(1))
 		assert.deepEqual(published, [])
 		yield* SubscriptionRef.set(inventory, ['one', 'two'])
@@ -740,7 +728,7 @@ await test('cached controls are ready before the socket opens and discovery can 
 		assert.ok(socket.closed)
 		assert.ok(actions.selectSource)
 	})
-	const live = ModuleBase.layer(definition.config, definition.make).pipe(
+	const live = ModuleBase.layer(definition.config, definition.main).pipe(
 		Layer.provideMerge(Layer.merge(api, transport)),
 	)
 	await Effect.runPromise(program.pipe(Effect.provide(live.pipe(Layer.provideMerge(TestClock.layer())))))
@@ -781,7 +769,7 @@ await test(
 				},
 			},
 		)
-		const live = ModuleBase.layer(definition.config, definition.make).pipe(
+		const live = ModuleBase.layer(definition.config, definition.main).pipe(
 			Layer.provideMerge(Layer.merge(api, transport)),
 		)
 		const tick = TestClock.adjust(Duration.millis(1))
@@ -915,10 +903,9 @@ await test('a session can mount only dynamic controls and disconnect cancels act
 		const inventory = yield* SubscriptionRef.make('input')
 		let cancelled = 0
 		const device = Domain.dynamic(SubscriptionRef.changes(inventory), (name) =>
-			domain({
-				name,
-				actions: {
-					[name]: action({
+			Domain.make(name, {
+				actions: [
+					Action.make(name, {
 						name,
 						run: () =>
 							Deferred.succeed(started, undefined).pipe(
@@ -930,10 +917,10 @@ await test('a session can mount only dynamic controls and disconnect cancels act
 								),
 							),
 					}),
-				},
+				],
 			}),
 		)
-		const connection = yield* makeSupervisor(() => Domain.mount([device]))
+		const connection = yield* makeSupervisor(() => mount([device]))
 		const session = Option.some({
 			identity: 'device',
 			open: Effect.succeed({ session: undefined, listen: Effect.never }),
@@ -979,13 +966,14 @@ await test('slow discovery leaves other domains free to publish and merges with 
 		setPresetDefinitions: () => Effect.void,
 		setVariableDefinitions: () => Effect.void,
 	})
-	const control = (name: string) => domain({ name, actions: { [name]: action({ name, run: () => Effect.void }) } })
+	const control = (name: string) =>
+		Domain.make(name, { actions: [Action.make(name, { name, run: () => Effect.void })] })
 	const program = Effect.gen(function* () {
 		const ready = yield* Deferred.make<void>()
 		const inventory = yield* SubscriptionRef.make('a')
 		const slow = Domain.dynamic(Stream.make('slow'), (name) => Deferred.await(ready).pipe(Effect.as(control(name))))
 		const fast = Domain.dynamic(SubscriptionRef.changes(inventory), control)
-		yield* Domain.mount([slow, fast])
+		yield* mount([slow, fast])
 		const tick = TestClock.adjust(Duration.millis(1))
 		yield* tick
 		yield* SubscriptionRef.set(inventory, 'b')

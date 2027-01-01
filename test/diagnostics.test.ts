@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
-import { Deferred, Effect, Option, Schema } from 'effect'
+import { Deferred, Effect, Layer, Option, Schema } from 'effect'
 import { BaseConfig } from '../src/config.ts'
 import {
 	ConnectionError,
@@ -10,26 +10,26 @@ import {
 	Module,
 	ModuleStatus,
 	Status,
-	Rpc,
 	Session,
 	type Transport,
-	action,
-	variables,
 	type SendStrategy,
-	domain,
+	Action,
+	Variables,
 } from '../src/module-api/index.ts'
+import { mount } from '../src/module-api/domain.ts'
 import { makeSupervisor, type Attempt } from '../src/module-api/session.ts'
 import { toCompanion, type Runtime } from '../src/module-api/instance.ts'
+import { mounted } from './api.ts'
 import { startModule } from './harness.ts'
 
-type Make = Effect.Effect<void, never, Runtime>
+type Live = Layer.Layer<never, never, Runtime>
 
 const start = (
 	t: TestContext,
-	make: Make,
+	layer: Live,
 	config: Parameters<typeof Module.configValues>[0] = BaseConfig,
 	send?: SendStrategy,
-) => startModule(t, toCompanion({ config: Module.configValues(config), make, send }))
+) => startModule(t, toCompanion({ config: Module.configValues(config), main: layer, send }))
 
 const settle = async () => {
 	for (let turn = 0; turn < 20; turn++) {
@@ -38,16 +38,16 @@ const settle = async () => {
 }
 
 const runs = (name: string, run: Effect.Effect<void>) =>
-	domain({ name, actions: { run: action({ name, run: () => run }) } })
+	Domain.make(name, { actions: [Action.make('run', { name, run: () => run })] })
 
 // A session over a transport that the test controls.
 const connect = (open: Transport['open']) => {
-	class Remote extends Rpc.Session<Remote>()('test/Remote', {
+	class Remote extends Session.Service<Remote>()('test/Remote', {
 		connect: Effect.succeed({ key: 'test', open }),
 		incoming: Schema.Struct({ amount: Schema.Int }),
 		outgoing: Schema.String,
 	}) {}
-	return Session.supervise({ rpc: Remote })
+	return mounted(Remote.whileConnected())
 }
 // Skips the RPC, for tests that are only about the supervisor.
 const attempt = (listen: Effect.Effect<void, ConnectionError>): Attempt<undefined> => ({
@@ -56,21 +56,23 @@ const attempt = (listen: Effect.Effect<void, ConnectionError>): Attempt<undefine
 })
 
 await test('a module without a connection reports that it is ready', async (t) => {
-	const { instance, statuses } = start(t, Effect.void)
+	const { instance, statuses } = start(t, Layer.empty)
 	await instance.init({}, true)
 	assert.deepEqual(statuses, [[Status.Ok, null]])
 })
 
 await test('a module that already reported a status keeps it', async (t) => {
-	const make = ModuleStatus.create(Status.UnknownWarning).pipe(Effect.flatMap((item) => item.set('Low signal')))
-	const { instance, statuses } = start(t, make)
+	const layer = Layer.effectDiscard(
+		ModuleStatus.create(Status.UnknownWarning).pipe(Effect.flatMap((item) => item.set('Low signal'))),
+	)
+	const { instance, statuses } = start(t, layer)
 	await instance.init({}, true)
 	assert.deepEqual(statuses, [[Status.UnknownWarning, 'Low signal']])
 })
 
 await test('a module with a connection never looks ready before it has connected', async (t) => {
-	const make = connect(Effect.never)
-	const { instance, statuses } = start(t, make)
+	const layer = connect(Effect.never)
+	const { instance, statuses } = start(t, layer)
 	await instance.init({}, true)
 	await settle()
 	assert.deepEqual(statuses, [[Status.Connecting, null]])
@@ -84,7 +86,7 @@ await test('invalid settings name each field without revealing its value', async
 			host: Field.text({ label: 'Host', default: 'a' }),
 		}),
 	)
-	const { instance, statuses, logs } = start(t, Effect.void, config)
+	const { instance, statuses, logs } = start(t, Layer.empty, config)
 	await instance.init({ port: 12 }, true, { key: 'hunter2' })
 	assert.deepEqual(statuses, [[Status.BadConfig, 'Check these settings: Port, API key.']])
 	assert.equal(logs.length, 1)
@@ -95,12 +97,14 @@ await test('invalid settings name each field without revealing its value', async
 })
 
 await test('a crash while mounting session controls is logged with its cause', async (t) => {
-	const make = Effect.gen(function* () {
-		yield* Domain.mount([runs('First', Effect.void)])
-		const connection = yield* makeSupervisor(() => Domain.mount([runs('Second', Effect.void)]))
-		yield* connection.replace(Option.some(attempt(Effect.never)))
-	})
-	const { instance, statuses, logs } = start(t, make)
+	const layer = Layer.effectDiscard(
+		Effect.gen(function* () {
+			yield* mount([runs('First', Effect.void)])
+			const connection = yield* makeSupervisor(() => mount([runs('Second', Effect.void)]))
+			yield* connection.replace(Option.some(attempt(Effect.never)))
+		}),
+	)
+	const { instance, statuses, logs } = start(t, layer)
 	await instance.init({}, true)
 	await settle()
 	assert.equal(statuses.at(-1)?.[0], Status.ConnectionFailure)
@@ -124,11 +128,13 @@ await test('a rejected device message is logged with the reason', async (t) => {
 
 await test('an action interrupted by a disconnect ends with a clear warning', async (t) => {
 	const dropped = await Effect.runPromise(Deferred.make<void, ConnectionError>())
-	const make = Effect.gen(function* () {
-		const connection = yield* makeSupervisor(() => Domain.mount([runs('Slow', Effect.never)]))
-		yield* connection.replace(Option.some(attempt(Deferred.await(dropped))))
-	})
-	const { instance, logs, press } = start(t, make)
+	const layer = Layer.effectDiscard(
+		Effect.gen(function* () {
+			const connection = yield* makeSupervisor(() => mount([runs('Slow', Effect.never)]))
+			yield* connection.replace(Option.some(attempt(Deferred.await(dropped))))
+		}),
+	)
+	const { instance, logs, press } = start(t, layer)
 	await instance.init({}, true)
 	await settle()
 	const pending = press('run')
@@ -139,13 +145,12 @@ await test('an action interrupted by a disconnect ends with a clear warning', as
 })
 
 await test('variables that a domain forgets to return are reported', async (t) => {
-	const forgetful = Effect.map(variables(Schema.Struct({ level: Schema.Int })), (state) =>
-		domain({
-			name: 'Lamp',
+	const forgetful = Effect.map(Variables.make(Schema.Struct({ level: Schema.Int })), (state) =>
+		Domain.make('Lamp', {
 			reactions: [state.publish({ level: 1 })],
 		}),
 	)
-	const { instance } = start(t, Domain.mount([forgetful]))
+	const { instance } = start(t, mounted(forgetful))
 	await assert.rejects(instance.init({}, true), /Domain "Lamp" creates variables but does not return them/)
 })
 
@@ -156,18 +161,19 @@ await test('the module chooses how variables are sent, also for domains of a con
 		return changes
 	}
 	const lamp = (name: string) =>
-		Effect.map(variables(Schema.Struct({ [name]: Schema.Int })), (state) =>
-			domain({
-				name,
+		Effect.map(Variables.make(Schema.Struct({ [name]: Schema.Int })), (state) =>
+			Domain.make(name, {
 				variables: state,
 			}),
 		)
-	const make = Effect.gen(function* () {
-		yield* Domain.mount([lamp('always')])
-		const connection = yield* makeSupervisor(() => Domain.mount([lamp('session')]))
-		yield* connection.replace(Option.some(attempt(Effect.never)))
-	})
-	const { instance } = start(t, make, BaseConfig, send)
+	const layer = Layer.effectDiscard(
+		Effect.gen(function* () {
+			yield* mount([lamp('always')])
+			const connection = yield* makeSupervisor(() => mount([lamp('session')]))
+			yield* connection.replace(Option.some(attempt(Effect.never)))
+		}),
+	)
+	const { instance } = start(t, layer, BaseConfig, send)
 	await instance.init({}, true)
 	await settle()
 	assert.deepEqual(strategies, ['used', 'used'])

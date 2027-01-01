@@ -14,7 +14,7 @@ interface Subscriber<Item, E> {
 export function makeSubscribers<Item, E = never>() {
 	const subscribers = new Set<Subscriber<Item, E>>()
 
-	const queue = Effect.fn('Rpc.subscribe')(function* <A extends Item>(accepts: (item: Item) => item is A) {
+	const queue = Effect.fn('Session.subscribe')(function* <A extends Item>(accepts: (item: Item) => item is A) {
 		const items = yield* Effect.acquireRelease(Queue.bounded<A, E>(capacity), Queue.shutdown)
 		let behind = false
 		const replaceOldest = (item: A) =>

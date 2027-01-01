@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Duration, Effect, Option, Schema, type Scope, Stream } from 'effect'
 import { TestClock } from 'effect/testing'
-import { LiveMap, variables } from '../src/module-api/index.ts'
+import { LiveMap, Variables } from '../src/module-api/index.ts'
 
 const tick = TestClock.adjust(Duration.millis(1)).pipe(Effect.repeat({ times: 3 }), Effect.asVoid)
 const run = <E>(program: Effect.Effect<void, E, Scope.Scope>) =>
@@ -85,7 +85,7 @@ await test('a slow follower skips what is out of date, and ends with the latest 
 await test('a change to one variable leaves those who follow another alone', () =>
 	run(
 		Effect.gen(function* () {
-			const state = yield* variables(Schema.Struct({ level: Schema.Int, name: Schema.String }))
+			const state = yield* Variables.make(Schema.Struct({ level: Schema.Int, name: Schema.String }))
 			let woken = 0
 			const names = yield* watch(
 				state.changes('name').pipe(

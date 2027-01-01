@@ -1,5 +1,5 @@
 import { Duration, Effect, Option, Schema, Stream } from 'effect'
-import { domain } from '../../../../src/module-api/index.ts'
+import { Domain } from '../../../../src/module-api/index.ts'
 import { ConfigValues, InputId, type Known, type KnownPort, OutputId, SerialId, knownHub } from '../config.ts'
 import { Hub, type Lock } from '../hub/state.ts'
 import * as Protocol from '../hub/protocol.ts'
@@ -91,8 +91,7 @@ export const sync = Effect.gen(function* () {
 	const videoRoutes = (body: Routes, offset = 0) => video.reportRoutes(outputRows(body, offset, inputOf))
 	const videoLocks = (body: Locks, offset = 0) => video.locks.set(outputRows(body, offset, lock))
 
-	return domain({
-		name: 'Synchronize',
+	return Domain.make('Synchronize', {
 		reactions: [
 			session.receive(Protocol.OutputRouting).pipe(Stream.runForEach(({ body }) => videoRoutes(body))),
 			session.receive(Protocol.MonitorRouting).pipe(Stream.runForEach(({ body }) => videoRoutes(body, outputs))),

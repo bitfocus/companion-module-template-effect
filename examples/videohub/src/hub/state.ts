@@ -1,4 +1,4 @@
-import { Context, Effect, Option } from 'effect'
+import { Context, Effect, Layer, Option } from 'effect'
 import { LiveMap } from '../../../../src/module-api/index.ts'
 import type { InputId, OutputId, SerialId } from '../config.ts'
 import { Problem } from '../problem.ts'
@@ -67,8 +67,11 @@ export class Hub extends Context.Service<
 	Hub,
 	{ readonly video: Matrix<OutputId, InputId>; readonly serial: Matrix<SerialId, SerialId> }
 >()('videohub/Hub') {
-	static readonly make = Effect.all({
-		video: makeMatrix<OutputId, InputId>(),
-		serial: makeMatrix<SerialId, SerialId>(),
-	})
+	static readonly layer = Layer.effect(
+		this,
+		Effect.all({
+			video: makeMatrix<OutputId, InputId>(),
+			serial: makeMatrix<SerialId, SerialId>(),
+		}),
+	)
 }

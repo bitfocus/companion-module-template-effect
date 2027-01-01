@@ -1,5 +1,6 @@
 import type { InstanceBase } from '@companion-module/base'
 import { Effect, Layer, Schema, Stream } from 'effect'
+import { type Mountable, mount } from '../src/module-api/domain.ts'
 import { DomainRegistry } from '../src/module-api/domain-registry.ts'
 import ModuleInstance from '../src/entrypoint.ts'
 import { ModuleApi, ActionContext, type Selection, type Settings } from '../src/module-api/index.ts'
@@ -68,6 +69,9 @@ export function testSettings<C>(config: C): Settings<C> {
 	})
 	return { ...view(config), select: (selector) => view(selector(config)), update: () => Effect.void }
 }
+
+// Domains by themselves, for tests that put a module together in their own way.
+export const mounted = <R = never>(...domains: readonly Mountable<R>[]) => Layer.effectDiscard(mount(domains))
 
 // A module that never changes its settings, for domains that use a session only now and then.
 export const testModule = (): ModuleContext['Service'] => ({

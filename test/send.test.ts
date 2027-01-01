@@ -2,17 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Duration, Effect, Layer, Option, Schema, Stream } from 'effect'
 import { TestClock } from 'effect/testing'
-import {
-	Domain,
-	ModuleApi,
-	Send,
-	action,
-	feedback,
-	variables,
-	type SendStrategy,
-	type Variables,
-	domain,
-} from '../src/module-api/index.ts'
+import { Domain, ModuleApi, Send, type SendStrategy, Action, Feedback, Variables } from '../src/module-api/index.ts'
+import { mount } from '../src/module-api/domain.ts'
 import { DefaultSend } from '../src/module-api/send.ts'
 import { testApi, withDomains } from './api.ts'
 
@@ -48,19 +39,18 @@ function run(use: (lamp: Mounted) => Effect.Effect<void>, send?: SendStrategy<Ch
 	})
 	const program = Effect.gen(function* () {
 		let mounted: Omit<Mounted, 'sent' | 'press'> | undefined
-		yield* Domain.mount([
-			Effect.map(variables(State, { send }), (state) => {
+		yield* mount([
+			Effect.map(Variables.make(State, { send }), (state) => {
 				mounted = { state }
-				return domain({
-					name: 'Lamp',
+				return Domain.make('Lamp', {
 					variables: state,
-					actions: {
-						dim: action({
+					actions: [
+						Action.make('dim', {
 							name: 'Dim',
 							run: () => state.update(({ level = 0 }) => ({ level: level - 1 })),
 						}),
-					},
-					feedbacks: { lit: feedback({ name: 'Lit', style: {}, when: Stream.make(true) }) },
+					],
+					feedbacks: [Feedback.make('lit', { name: 'Lit', style: {}, when: Stream.make(true) })],
 					reactions: [state.publish({ level: 0, muted: false })],
 				})
 			}),
@@ -226,7 +216,7 @@ await test('one change stays cheap with 30,000 variables', async () => {
 		Object.fromEntries(Array.from({ length: total }, (_, index) => [id(index), Schema.Int])),
 	)
 	const program = Effect.gen(function* () {
-		const levels = yield* variables(Levels, { send: Send.immediately })
+		const levels = yield* Variables.make(Levels, { send: Send.immediately })
 		const api = yield* ModuleApi
 		let largest = 0
 		yield* levels.connect({

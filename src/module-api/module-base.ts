@@ -14,27 +14,41 @@ import { ModuleContext } from './module-context.ts'
 import { ModuleStatus } from './module-status.ts'
 
 type Services = ModuleApi | ModuleStatus
-// The two host requests that have no other home. Settings, statuses and cleanup have their own services.
-export interface HostHooks {
-	readonly http?: (
-		request: CompanionHTTPRequest,
-	) => Effect.Effect<CompanionHTTPResponse, never, Services | Scope.Scope>
-	readonly recording?: (active: boolean) => Effect.Effect<void, never, Services | Scope.Scope>
-}
+type Http = (request: CompanionHTTPRequest) => Effect.Effect<CompanionHTTPResponse, never, Services | Scope.Scope>
+type Recording = (active: boolean) => Effect.Effect<void, never, Services | Scope.Scope>
 
-export type Make<R> = Effect.Effect<HostHooks | void, never, R>
+// The two host requests that have no other home. Settings, statuses and cleanup have their own services.
+export class HostHooks extends Context.Service<HostHooks, { http?: Http; recording?: Recording }>()(
+	'companion/HostHooks',
+) {
+	/** Answers HTTP requests to this connection. */
+	static readonly http = <R = never>(handler: Http | Effect.Effect<Http, never, R>) =>
+		Layer.effectDiscard(
+			Effect.gen(function* () {
+				const hooks = yield* HostHooks
+				hooks.http = Effect.isEffect(handler) ? yield* handler : handler
+			}),
+		)
+	/** Hears when somebody starts or stops recording actions. */
+	static readonly recording = <R = never>(handler: Recording | Effect.Effect<Recording, never, R>) =>
+		Layer.effectDiscard(
+			Effect.gen(function* () {
+				const hooks = yield* HostHooks
+				hooks.recording = Effect.isEffect(handler) ? yield* handler : handler
+			}),
+		)
+}
 
 export class ModuleBase extends Context.Service<
 	ModuleBase,
 	{
 		readonly configure: (input: unknown) => Effect.Effect<void, never, Services>
-		readonly http: HostHooks['http']
-		readonly recording: HostHooks['recording']
+		readonly hooks: HostHooks['Service']
 	}
 >()('companion/ModuleBase') {
 	static layer<S extends Form, R>(
 		config: ConfigSource<S>,
-		make: Make<R | ConfigDependency<S>>,
+		main: Layer.Layer<never, never, R | ConfigDependency<S>>,
 		state?: SettingsState<S['Type']>,
 	) {
 		type C = S['Type']
@@ -46,16 +60,17 @@ export class ModuleBase extends Context.Service<
 				const ref = state ?? (yield* makeSettingsState<C>())
 				const { settings, accept, notify, updated } = yield* makeSettings(config.schema, ref)
 				const domains = yield* DomainRegistry.make
-				const hooks =
-					(yield* make.pipe(
-						Effect.provideService(config, settings),
-						Effect.provideService(DomainRegistry, domains),
-						Effect.provideService(ModuleContext, {
-							onConfigure: (listener) => settings.onConfigure(listener),
-							isConfigured: Effect.map(settings.get, Option.isSome),
-							updated,
-						}),
-					)) ?? {}
+				const hooks: HostHooks['Service'] = {}
+				yield* Layer.build(main).pipe(
+					Effect.provideService(config, settings),
+					Effect.provideService(DomainRegistry, domains),
+					Effect.provideService(HostHooks, hooks),
+					Effect.provideService(ModuleContext, {
+						onConfigure: (listener) => settings.onConfigure(listener),
+						isConfigured: Effect.map(settings.get, Option.isSome),
+						updated,
+					}),
+				)
 				const lock = yield* Semaphore.make(1)
 				const configure = Effect.fn('ModuleBase.configure')(function* (input: unknown) {
 					yield* accept(input).pipe(
@@ -74,7 +89,7 @@ export class ModuleBase extends Context.Service<
 						}),
 					)
 				}, Semaphore.withPermit(lock))
-				return ModuleBase.of({ configure, http: hooks.http, recording: hooks.recording })
+				return ModuleBase.of({ configure, hooks })
 			}),
 		)
 	}

@@ -1,5 +1,5 @@
-import { Context, Effect, Option, Record, Schema, Stream, SubscriptionRef } from 'effect'
-import { Field, action, domain, feedback, variables } from '../../../../src/module-api/index.ts'
+import { Context, Effect, Layer, Option, Schema, Stream, SubscriptionRef } from 'effect'
+import { Action, Domain, Feedback, Field, Preset, Variables } from '../../../../src/module-api/index.ts'
 import { Color } from '../colors.ts'
 import { commands } from '../hub/commands.ts'
 import { ConfigValues, type InputId, type OutputId, type Ports } from '../config.ts'
@@ -18,7 +18,7 @@ interface Selected {
 export class Selection extends Context.Service<Selection, SubscriptionRef.SubscriptionRef<Selected>>()(
 	'videohub/Selection',
 ) {
-	static readonly make = SubscriptionRef.make<Selected>({})
+	static readonly layer = Layer.effect(this, SubscriptionRef.make<Selected>({}))
 }
 
 const State = Schema.Struct({
@@ -37,7 +37,7 @@ export const selection = Effect.fn('Selection')(function* (ports: Ports) {
 	const { route } = yield* commands(ports)
 	const settings = yield* ConfigValues
 	const selected = yield* Selection
-	const state = yield* variables(State)
+	const state = yield* Variables.make(State)
 	const changes = SubscriptionRef.changes(selected)
 	// The source on the selected destination. It moves along when another one is selected.
 	const routed = changes.pipe(
@@ -84,162 +84,151 @@ export const selection = Effect.fn('Selection')(function* (ports: Ports) {
 		id,
 		label: `${id}: ${label}`,
 	}))
-	const DestinationOption = Schema.Struct({ destination: portField('Destination', outputs) })
+	const Destination = Schema.Struct({ destination: portField('Destination', outputs) })
 	const Input = Schema.Struct({ input: portField('Source', inputs) })
 	const Output = Schema.Struct({ output: portField('Destination', outputs) })
-	const stepSelected = (offset: number) =>
-		({ destination: 'selected', offset, wrap: true, ignore_lock: false }) as const
 	const queuedStyle = { bgcolor: Color.red, color: Color.white }
+	const clearQueue = change(({ destination }) => ({ destination }))
 
-	return domain({
-		name: 'Selection',
+	const SelectDestination = Action.make('select_destination', {
+		name: 'Video: Select destination',
+		options: Destination,
+		run: ({ destination }) => select(destination),
+	})
+	const StepDestination = Action.make('select_destination_step', {
+		name: 'Video: Step selected destination',
+		options: Schema.Struct(stepFields),
+		run: ({ offset, wrap }) =>
+			Effect.flatMap(SubscriptionRef.get(selected), ({ destination }) =>
+				select(step(outputs, destination, offset, wrap)),
+			),
+	})
+	const RouteSource = Action.make('route_source', {
+		name: 'Video: Route source to selected destination',
+		options: Schema.Struct({ source: portField('Source', inputs), ignore_lock: ignoreLock }),
+		run: ({ source, ignore_lock }) =>
+			Effect.flatMap(requireSelected, (destination) => routeOrQueue(destination, source, ignore_lock)),
+	})
+	const StepSource = Action.make('route_source_step', {
+		name: 'Video: Step source routed to destination',
+		options: Schema.Struct({
+			destination: Field.dropdown({
+				label: 'Destination',
+				choices: [{ id: 'selected', label: 'Selected Destination' }, ...destinations],
+				default: 'selected',
+			}),
+			...stepFields,
+			ignore_lock: ignoreLock,
+		}),
+		run: Effect.fn('Selection.step')(function* ({ destination: choice, offset, wrap, ignore_lock }) {
+			const destination = choice === 'selected' ? yield* requireSelected : choice
+			const { queued } = yield* SubscriptionRef.get(selected)
+			// Each turn of an encoder continues from the source that already waits.
+			const current =
+				queued?.destination === destination
+					? queued.source
+					: Option.getOrUndefined(yield* video.routes.get(destination))
+			yield* routeOrQueue(destination, step(inputs, current, offset, wrap), ignore_lock)
+		}),
+	})
+	const Take = Action.make('take', {
+		name: 'Video: Take queued route',
+		options: Schema.Struct({ ignore_lock: ignoreLock }),
+		run: Effect.fn('Selection.take')(function* ({ ignore_lock }) {
+			const { queued } = yield* SubscriptionRef.get(selected)
+			yield* clearQueue
+			if (queued) {
+				yield* route(queued.destination, queued.source, ignore_lock)
+			}
+		}),
+	})
+	const Clear = Action.make('clear', { name: 'Video: Clear queued route', run: () => clearQueue })
+
+	const DestinationSelected = Feedback.make('selected_destination', {
+		name: 'Video: specified destination is selected',
+		options: Output,
+		style: { bgcolor: Color.yellow, color: Color.black },
+		when: ({ output }) => changes.pipe(Stream.map(({ destination }) => destination === output)),
+	})
+	const SourceSelected = Feedback.make('selected_source', {
+		name: 'Video: Specified source is routed to selected destination',
+		options: Input,
+		style: { bgcolor: Color.white, color: Color.black },
+		when: ({ input }) => routed.pipe(Stream.map(Option.contains(input))),
+	})
+	const Queued = Feedback.make('take', {
+		name: 'Video: If there is a route queued',
+		style: queuedStyle,
+		when: changes.pipe(Stream.map(({ queued }) => queued !== undefined)),
+	})
+	const SourceQueued = Feedback.make('take_tally_source', {
+		name: 'Video: If the Specified source is queued for a take',
+		options: Input,
+		style: queuedStyle,
+		when: ({ input }) =>
+			changes.pipe(
+				Stream.map(({ destination, queued }) => queued?.source === input && queued.destination === destination),
+			),
+	})
+	const DestinationQueued = Feedback.make('take_tally_dest', {
+		name: 'Video: If the specified destination is queued for a take',
+		options: Output,
+		style: queuedStyle,
+		when: ({ output }) => changes.pipe(Stream.map(({ queued }) => queued?.destination === output)),
+	})
+
+	const take = Take.with({ ignore_lock: false })
+	const stepSelected = (offset: number) =>
+		StepSource.with({ destination: 'selected', offset, wrap: true, ignore_lock: false })
+
+	return Domain.make('Selection', {
 		variables: state,
-		actions: {
-			select_destination: action({
-				name: 'Video: Select destination',
-				options: DestinationOption,
-				run: ({ destination }) => select(destination),
-			}),
-			select_destination_step: action({
-				name: 'Video: Step selected destination',
-				options: Schema.Struct(stepFields),
-				run: ({ offset, wrap }) =>
-					Effect.flatMap(SubscriptionRef.get(selected), ({ destination }) =>
-						select(step(outputs, destination, offset, wrap)),
-					),
-			}),
-			route_source: action({
-				name: 'Video: Route source to selected destination',
-				options: Schema.Struct({ source: portField('Source', inputs), ignore_lock: ignoreLock }),
-				run: ({ source, ignore_lock }) =>
-					Effect.flatMap(requireSelected, (destination) => routeOrQueue(destination, source, ignore_lock)),
-			}),
-			route_source_step: action({
-				name: 'Video: Step source routed to destination',
-				options: Schema.Struct({
-					destination: Field.dropdown({
-						label: 'Destination',
-						choices: [{ id: 'selected', label: 'Selected Destination' }, ...destinations],
-						default: 'selected',
-					}),
-					...stepFields,
-					ignore_lock: ignoreLock,
-				}),
-				run: Effect.fn('Selection.step')(function* ({ destination: choice, offset, wrap, ignore_lock }) {
-					const destination = choice === 'selected' ? yield* requireSelected : choice
-					const { queued } = yield* SubscriptionRef.get(selected)
-					// Each turn of an encoder continues from the source that already waits.
-					const current =
-						queued?.destination === destination
-							? queued.source
-							: Option.getOrUndefined(yield* video.routes.get(destination))
-					yield* routeOrQueue(destination, step(inputs, current, offset, wrap), ignore_lock)
-				}),
-			}),
-			take: action({
-				name: 'Video: Take queued route',
-				options: Schema.Struct({ ignore_lock: ignoreLock }),
-				run: Effect.fn('Selection.take')(function* ({ ignore_lock }) {
-					const { queued } = yield* SubscriptionRef.get(selected)
-					yield* change(({ destination }) => ({ destination }))
-					if (queued) {
-						yield* route(queued.destination, queued.source, ignore_lock)
-					}
-				}),
-			}),
-			clear: action({
-				name: 'Video: Clear queued route',
-				run: () => change(({ destination }) => ({ destination })),
-			}),
-		},
-		feedbacks: {
-			selected_destination: feedback({
-				name: 'Video: specified destination is selected',
-				options: Output,
-				style: { bgcolor: Color.yellow, color: Color.black },
-				when: ({ output }) => changes.pipe(Stream.map(({ destination }) => destination === output)),
-			}),
-			selected_source: feedback({
-				name: 'Video: Specified source is routed to selected destination',
-				options: Input,
-				style: { bgcolor: Color.white, color: Color.black },
-				when: ({ input }) => routed.pipe(Stream.map(Option.contains(input))),
-			}),
-			take: feedback({
-				name: 'Video: If there is a route queued',
-				style: queuedStyle,
-				when: changes.pipe(Stream.map(({ queued }) => queued !== undefined)),
-			}),
-			take_tally_source: feedback({
-				name: 'Video: If the Specified source is queued for a take',
-				options: Input,
-				style: queuedStyle,
-				when: ({ input }) =>
-					changes.pipe(
-						Stream.map(
-							({ destination, queued }) => queued?.source === input && queued.destination === destination,
-						),
-					),
-			}),
-			take_tally_dest: feedback({
-				name: 'Video: If the specified destination is queued for a take',
-				options: Output,
-				style: queuedStyle,
-				when: ({ output }) => changes.pipe(Stream.map(({ queued }) => queued?.destination === output)),
-			}),
-		},
-		presets: {
-			take: {
-				name: 'Take',
+		actions: [SelectDestination, StepDestination, RouteSource, StepSource, Take, Clear],
+		feedbacks: [DestinationSelected, SourceSelected, Queued, SourceQueued, DestinationQueued],
+		presets: [
+			Preset.make('take', { name: 'Take', group: 'Actions', text: 'Take', press: take, when: Queued.with() }),
+			Preset.make('clear', {
+				name: 'Clear',
 				group: 'Actions',
-				text: 'Take',
-				press: { id: 'take', options: { ignore_lock: false } },
-				when: { id: 'take' },
-			},
-			clear: { name: 'Clear', group: 'Actions', text: 'Clear', press: { id: 'clear' }, when: { id: 'take' } },
-			encoder_select_destination: {
+				text: 'Clear',
+				press: Clear.with(),
+				when: Queued.with(),
+			}),
+			Preset.make('encoder_select_destination', {
 				name: 'Step selected destination',
 				group: 'Rotary encoders',
 				text: `Dest\n${state.text('selected_destination')}`,
-				rotateLeft: { id: 'select_destination_step', options: { offset: -1, wrap: true } },
-				rotateRight: { id: 'select_destination_step', options: { offset: 1, wrap: true } },
-			},
-			encoder_route_source: {
+				rotateLeft: StepDestination.with({ offset: -1, wrap: true }),
+				rotateRight: StepDestination.with({ offset: 1, wrap: true }),
+			}),
+			Preset.make('encoder_route_source', {
 				name: 'Step source of selected destination, and press to take it',
 				group: 'Rotary encoders',
 				text: `Src\n${state.text('selected_source')}`,
-				press: { id: 'take', options: { ignore_lock: false } },
-				rotateLeft: { id: 'route_source_step', options: stepSelected(-1) },
-				rotateRight: { id: 'route_source_step', options: stepSelected(1) },
-				when: { id: 'take' },
-			},
-			...Record.fromIterableWith(outputs, ({ id, label }) => [
-				`select_destination_${id}`,
-				{
+				press: take,
+				rotateLeft: stepSelected(-1),
+				rotateRight: stepSelected(1),
+				when: Queued.with(),
+			}),
+			...outputs.map(({ id, label }) =>
+				Preset.make(`select_destination_${id}`, {
 					name: `Select ${label}`,
 					group: 'Select destination (X)',
 					text: labelText.output(id),
-					press: { id: 'select_destination' as const, options: { destination: id } },
-					when: [
-						{ id: 'selected_destination' as const, options: { output: id } },
-						{ id: 'take_tally_dest' as const, options: { output: id } },
-					],
-				},
-			]),
-			...Record.fromIterableWith(inputs, ({ id, label }) => [
-				`route_source_${id}`,
-				{
+					press: SelectDestination.with({ destination: id }),
+					when: [DestinationSelected.with({ output: id }), DestinationQueued.with({ output: id })],
+				}),
+			),
+			...inputs.map(({ id, label }) =>
+				Preset.make(`route_source_${id}`, {
 					name: `Route ${label} to selected destination`,
 					group: 'Route source (Y)',
 					text: labelText.input(id),
-					press: { id: 'route_source' as const, options: { source: id, ignore_lock: false } },
-					when: [
-						{ id: 'selected_source' as const, options: { input: id } },
-						{ id: 'take_tally_source' as const, options: { input: id } },
-					],
-				},
-			]),
-		},
+					press: RouteSource.with({ source: id, ignore_lock: false }),
+					when: [SourceSelected.with({ input: id }), SourceQueued.with({ input: id })],
+				}),
+			),
+		],
 		reactions: [routed.pipe(Stream.runForEach(() => show))],
 	})
 })

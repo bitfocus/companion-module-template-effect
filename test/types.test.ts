@@ -1,136 +1,119 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Effect, Schema, Stream } from 'effect'
+import { Context, Effect, Layer, Schema, Stream } from 'effect'
 import { ConfigValues } from '../src/config.ts'
 import { RemoteSession } from '../src/remote-session.ts'
 import { counter } from '../src/domains/counter.ts'
 import { discovery, saveInventory } from '../src/domains/sources.ts'
-import { make } from '../src/main.ts'
 import {
+	Action,
 	Domain,
+	Feedback,
 	Field,
-	Rpc,
+	Preset,
 	Session,
 	Transport,
-	action,
-	domain,
-	feedback,
-	value,
-	variables,
+	Value,
+	Variables,
+	Module,
 } from '../src/module-api/index.ts'
+import type { Mountable } from '../src/module-api/domain.ts'
 import type { Runtime } from '../src/module-api/instance.ts'
 
-type Missing<T> = Exclude<Effect.Services<T>, Runtime | (typeof ConfigValues)['Identifier']>
-type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
+// What `Module.make` accepts as its domains.
+type Fits<Domains, Services = never> = [Domains] extends [
+	readonly Mountable<Runtime | (typeof ConfigValues)['Identifier'] | Services>[],
+]
+	? true
+	: false
 
 // `yarn check:types` fails here if misplaced session work is no longer noticed.
-await test('a domain that needs a session only fits under the supervisor of that session', () => {
-	const session = { rpc: RemoteSession, domains: [saveInventory] }
-	const misplaced = Effect.all([Domain.mount([counter, saveInventory]), Session.supervise(session)], {
-		discard: true,
-	})
-	class Twin extends Rpc.Session<Twin>()('test/Twin', {
+await test('a domain that needs a session only fits where that session is connected', () => {
+	class Counts extends Context.Service<Counts, { readonly total: number }>()('test/Counts') {
+		static readonly layer = Layer.succeed(this, { total: 1 })
+	}
+	class Twin extends Session.Service<Twin>()('test/Twin', {
 		connect: Effect.succeed(Transport.webSocket('ws://twin')),
 		incoming: Schema.String,
 		outgoing: Schema.String,
 	}) {}
-	const wrongRemote = Session.supervise({ rpc: Twin, domains: [saveInventory] })
-	// A domain without needs must not hide the needs of the module around it.
-	const plain = Effect.all([Domain.mount([discovery]), RemoteSession], { discard: true })
-	const checks: [
-		Same<Missing<typeof plain>, RemoteSession>,
-		Same<Missing<typeof misplaced>, RemoteSession>,
-		Same<Missing<typeof wrongRemote>, RemoteSession>,
-		Same<Missing<typeof make>, never>,
-	] = [true, true, true, true]
-	assert.ok(checks.every(Boolean))
+	const counting = Effect.map(Counts, () => Domain.make('Counting', {}))
+	const during = RemoteSession.whileConnected([saveInventory])
+	const duringBoth = RemoteSession.whileConnected([saveInventory, counting])
+	const wrongRemote = Twin.whileConnected([saveInventory])
+	// A domain without needs must not hide the needs of the others.
+	const mixed = [discovery, counter, saveInventory]
+	const needsCounts = [counter, counting]
+
+	const fits: [
+		Fits<[typeof counter, typeof during]>,
+		Fits<typeof mixed>,
+		Fits<[typeof wrongRemote]>,
+		// Nothing provides the service, and then something does.
+		Fits<typeof needsCounts>,
+		Fits<typeof needsCounts, Counts>,
+		Fits<[typeof duringBoth]>,
+		Fits<[typeof duringBoth], Counts>,
+	] = [true, false, false, false, true, false, true]
+	assert.equal(fits.length, 7)
+
+	const config = ConfigValues
+	const definitions = [
+		Module.make({ config, domains: [counter, during] }),
+		Module.make({ config, layer: Counts.layer, domains: [counting, duringBoth] }),
+	]
+	assert.equal(definitions.length, 2)
 })
 
 await test('presets can only use controls and variables that exist, with the options they need', () => {
-	const level = variables(Schema.Struct({ level: Schema.Int }))
-	const controls = {
-		actions: {
-			dim: action({
-				name: 'Dim',
-				options: Schema.Struct({ by: Field.integer({ label: 'By', min: 1, max: 9, default: 1 }) }),
-				run: ({ by }) => Effect.logDebug(by),
-			}),
-			off: action({ name: 'Off', run: () => Effect.void }),
-		},
-		feedbacks: {
-			lit: feedback({ name: 'Lit', style: { bgcolor: 1 }, when: Stream.make(true) }),
-			level: value({ name: 'Level', result: Schema.Int, from: Stream.make(1) }),
-		},
-	}
+	const Dim = Action.make('dim', {
+		name: 'Dim',
+		options: Schema.Struct({ by: Field.integer({ label: 'By', min: 1, max: 9, default: 1 }) }),
+		run: ({ by }) => Effect.logDebug(by),
+	})
+	const Off = Action.make('off', { name: 'Off', run: () => Effect.void })
+	const Elsewhere = Action.make('elsewhere', { name: 'Elsewhere', run: () => Effect.void })
+	const Lit = Feedback.make('lit', { name: 'Lit', style: { bgcolor: 1 }, when: Stream.make(true) })
+	const Level = Value.make('level', { name: 'Level', result: Schema.Int, from: Stream.make(1) })
 	const button = { name: 'Button', text: '' }
-	const dim = { id: 'dim', options: { by: 1 } } as const
-	const domains = [
-		Effect.map(level, (state) =>
-			domain({
-				name: 'Lamp',
-				variables: state,
-				...controls,
-				presets: {
-					dim: { name: 'Dim', text: state.text('level'), press: dim, when: { id: 'lit' } },
-					off: { ...button, press: { id: 'off' } },
-				},
+
+	const lamp = Domain.make('Lamp', {
+		actions: [Dim, Off],
+		feedbacks: [Lit, Level],
+		presets: [
+			Preset.make('dim', { ...button, press: Dim.with({ by: 1 }), when: Lit.with() }),
+			Preset.make('both', { ...button, press: [Dim.with({ by: 1 }), Off.with()], release: Off.with() }),
+			...[1, 2, 3].map((by) => Preset.make(`dim_${by}`, { ...button, rotateLeft: Dim.with({ by }) })),
+		],
+	})
+	// The controls keep their own types, for tests.
+	const run: Effect.Effect<void> = lamp.actions.dim.run({ by: 1 })
+	assert.ok(run)
+	assert.deepEqual(Object.keys(lamp.feedbacks), ['lit', 'level'])
+
+	const mistakes = [
+		// @ts-expect-error -- The action needs options.
+		() => Dim.with(),
+		// @ts-expect-error -- The option does not exist.
+		() => Dim.with({ by: 1, to: 2 }),
+		// @ts-expect-error -- A feedback cannot be pressed.
+		() => Preset.make('a', { ...button, press: Lit.with() }),
+		// @ts-expect-error -- A value cannot change the look of a button.
+		() => Preset.make('a', { ...button, when: Level.with() }),
+		() =>
+			Domain.make('Lamp', {
+				actions: [Dim],
+				// @ts-expect-error -- The action belongs to another domain.
+				presets: [Preset.make('a', { ...button, press: Elsewhere.with() })],
 			}),
-		),
-		Effect.map(level, (state) =>
-			domain({
-				name: 'Lamp',
-				variables: state,
-				...controls,
+		() =>
+			// @ts-expect-error -- The value does not match its schema.
+			Value.make('level', { name: 'Level', result: Schema.Int, from: Stream.make('high') }),
+		() =>
+			Effect.map(Variables.make(Schema.Struct({ level: Schema.Int })), (state) =>
 				// @ts-expect-error -- The variable does not exist.
-				presets: { a: { ...button, text: state.text('x'), press: dim } },
-			}),
-		),
-		Effect.map(level, (state) =>
-			domain({
-				name: 'Lamp',
-				variables: state,
-				...controls,
-				// @ts-expect-error -- The action does not exist.
-				presets: { a: { ...button, press: { id: 'dimm' } } },
-			}),
-		),
-		Effect.map(level, (state) =>
-			domain({
-				name: 'Lamp',
-				variables: state,
-				...controls,
-				// @ts-expect-error -- The action needs options.
-				presets: { a: { ...button, press: { id: 'dim' } } },
-			}),
-		),
-		Effect.map(level, (state) =>
-			domain({
-				name: 'Lamp',
-				variables: state,
-				...controls,
-				presets: {
-					a: {
-						...button,
-						press: [dim, { id: 'off' }],
-						release: { id: 'off' },
-						// @ts-expect-error -- The action needs options when an encoder runs it too.
-						rotateLeft: { id: 'dim' },
-						when: [{ id: 'lit' }],
-					},
-				},
-			}),
-		),
-		Effect.map(level, (state) =>
-			domain({
-				name: 'Lamp',
-				variables: state,
-				...controls,
-				// @ts-expect-error -- A value cannot change the look of a button.
-				presets: { a: { ...button, press: dim, when: { id: 'level' } } },
-			}),
-		),
+				state.text('x'),
+			),
 	]
-	assert.equal(domains.length, 6)
-	// @ts-expect-error -- The value does not match its schema.
-	assert.ok(value({ name: 'Level', result: Schema.Int, from: Stream.make('high') }))
+	assert.equal(mistakes.length, 7)
 })

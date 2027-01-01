@@ -1,11 +1,11 @@
 import { Duration, Effect, Option, Schema } from 'effect'
-import { ConnectionError, Rpc, Transport } from '../../../../src/module-api/index.ts'
+import { ConnectionError, Session, Transport } from '../../../../src/module-api/index.ts'
 import { ConfigValues, address } from '../config.ts'
 import { Problem } from '../problem.ts'
 import { Ack, type Change, Device, Incoming, Nak, Outgoing } from './protocol.ts'
 
 // The hub starts by describing itself, and then reports every change, also those from its front panel.
-export class Videohub extends Rpc.Session<Videohub>()('videohub/Videohub', {
+export class Videohub extends Session.Service<Videohub>()('videohub/Videohub', {
 	connect: ConfigValues.read((config) =>
 		Option.map(address(config), (target) => Transport.tcp({ ...target, delimiter: '\n\n' })),
 	),

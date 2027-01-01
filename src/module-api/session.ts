@@ -12,12 +12,14 @@ import {
 } from 'effect'
 import { ConnectionError } from './connection-error.ts'
 import type { TransportServices } from './connection.ts'
-import { Domain, type DomainServices, type Mountable, type Needs } from './domain.ts'
-import type { DomainRegistry } from './domain-registry.ts'
+import { type DomainServices, type Mountable, type NeedsOf, mount } from './domain.ts'
+import type { DomainRegistry, Dynamic } from './domain-registry.ts'
 import { Status } from './module-api.ts'
 import { ModuleContext } from './module-context.ts'
 import { ModuleStatus, type StatusTracker } from './module-status.ts'
 import type { InvalidSettings } from './settings.ts'
+
+type ModuleServices = DomainServices | DomainRegistry | TransportServices
 
 // One way to connect with the current settings. Opening includes the login. Listening ends when the connection does.
 export interface Attempt<Value, R = never> {
@@ -168,38 +170,25 @@ export const makeSupervisor = Effect.fn('Session.supervisor')(function* <Value, 
 	return { stop, replace, leadsTo }
 })
 
-interface Supervise<S, Value, C, L, R> {
-	/** The session class. It knows how to connect, how to log in and what the messages look like. */
-	readonly rpc: {
-		readonly tag: Context.Key<S, Value>
-		readonly attempt: Effect.Effect<Option.Option<Attempt<Value, L>>, InvalidSettings, C>
-	}
-	/** Started for each session with the session as a service, and closed with it. */
-	readonly domains?: readonly Mountable<R>[]
+// What a session class knows: how to connect, how to log in and what the messages look like.
+interface SessionClass<S, Value, C, L> {
+	readonly tag: Context.Key<S, Value>
+	readonly attempt: Effect.Effect<Option.Option<Attempt<Value, L>>, InvalidSettings, C>
 }
 
-type SuperviseEffect = <S, Value, C = never, L = never, R = never>(
-	options: Supervise<S, Value, C, L, R>,
-) => Effect.Effect<
-	void,
-	never,
-	DomainServices | DomainRegistry | TransportServices | Needs<C | L | Exclude<Exclude<R, S>, Scope.Scope>>
->
-
-/** Keeps a remote connected while the settings allow it, and runs domains for as long as each session lasts. */
-const supervise: SuperviseEffect = Effect.fn('Session.supervise')(function* <S, Value, C, L, R>({
-	rpc,
-	domains = [],
-}: Supervise<S, Value, C, L, R>) {
+const supervise = Effect.fn('Session.supervise')(function* <S, Value, C, L, R>(
+	session: SessionClass<S, Value, C, L>,
+	domains: readonly Mountable<R>[],
+) {
 	const module = yield* ModuleContext
 	const services = yield* Effect.context<C>()
-	const supervisor = yield* makeSupervisor<Value, L, Exclude<R | DomainServices | DomainRegistry, S>>((session) =>
-		Domain.mount(domains).pipe(Effect.provideService(rpc.tag, session)),
+	const supervisor = yield* makeSupervisor<Value, L, Exclude<R | DomainServices | DomainRegistry, S>>((live) =>
+		mount(domains).pipe(Effect.provideService(session.tag, live)),
 	)
 	const turns = yield* Semaphore.make(1)
 	// Reads the settings again each time, because the module may have saved newer ones in the meantime.
 	const attempt = Effect.flatMap(module.isConfigured, (configured) =>
-		configured ? rpc.attempt.pipe(Effect.provideContext(services), Effect.option) : Effect.succeedNone,
+		configured ? session.attempt.pipe(Effect.provideContext(services), Effect.option) : Effect.succeedNone,
 	)
 	// A save from the settings form always counts, since repeating it retries a failed login.
 	const configure = attempt.pipe(
@@ -223,4 +212,17 @@ const supervise: SuperviseEffect = Effect.fn('Session.supervise')(function* <S, 
 	)
 })
 
-export const Session = { supervise }
+/**
+ * Keeps a remote connected while the settings allow it. The domains start with each session, with the session
+ * as a service, and close with it. It is mounted like a domain, and adds no controls of its own.
+ */
+export function whileConnected<S, Value, C, L, D extends readonly Mountable<unknown>[] = readonly []>(
+	session: SessionClass<S, Value, C, L>,
+	domains?: D,
+): Effect.Effect<Dynamic<never>, never, ModuleServices | C | L | Exclude<NeedsOf<D[number]>, S>>
+export function whileConnected<S, Value, C, L, R>(
+	session: SessionClass<S, Value, C, L>,
+	domains: readonly Mountable<R>[] = [],
+): Effect.Effect<Dynamic<never>, never, ModuleServices | C | L | Exclude<R, S>> {
+	return Effect.as(supervise(session, domains), { changes: Stream.empty })
+}

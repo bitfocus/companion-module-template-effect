@@ -19,7 +19,8 @@ import { Json } from './json.ts'
 import type { Transport } from './connection.ts'
 import { ConnectionError } from './connection-error.ts'
 import { ModuleContext } from './module-context.ts'
-import type { Attempt } from './session.ts'
+import type { Mountable } from './domain.ts'
+import { type Attempt, whileConnected } from './session.ts'
 import type { InvalidSettings } from './settings.ts'
 import { makeSubscribers } from './subscribers.ts'
 
@@ -89,7 +90,7 @@ export interface LoginSession<Input, Output> extends Commands<Input, Output> {
 }
 
 /** One connection. Everything here belongs to it, and ends with it. */
-export interface RpcSession<Input, Output, Login = void> extends Commands<Input, Output>, Messages<Input> {
+export interface LiveSession<Input, Output, Login = void> extends Commands<Input, Output>, Messages<Input> {
 	readonly address: string
 	/** What the login returned. */
 	readonly login: Login
@@ -175,7 +176,7 @@ const receiveFrom =
 
 type Arrivals<Input> = ReturnType<typeof makeSubscribers<Arrival<Input>>>
 interface Live<Input, Output, Login> {
-	readonly session: RpcSession<Input, Output, Login>
+	readonly session: LiveSession<Input, Output, Login>
 	readonly arrivals: Arrivals<Input>
 	readonly ended: Effect.Effect<boolean>
 	readonly scope: Scope.Scope
@@ -274,7 +275,7 @@ function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, 
 			)
 	}
 
-	return Effect.fn('Rpc.open')(function* (transport: Transport, hub: Hub<Input, Output, Login>) {
+	return Effect.fn('Session.open')(function* (transport: Transport, hub: Hub<Input, Output, Login>) {
 		const scope = yield* Effect.scope
 		const { listen, write } = yield* transport.open.pipe(failAfter(connectTimeout, 'Connection timed out'))
 		const ended = yield* Deferred.make<never, ConnectionError>()
@@ -297,7 +298,7 @@ function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, 
 		let delivering = false
 		const read = makeReader()
 		// Uninterruptible, because the first queue to fail makes the supervisor close this session.
-		const end = Effect.fn('Rpc.end')(function* (cause: Cause.Cause<ConnectionError>) {
+		const end = Effect.fn('Session.end')(function* (cause: Cause.Cause<ConnectionError>) {
 			yield* Deferred.failCause(ended, cause)
 			// Each queue hands out what already arrived before it reports the failure.
 			yield* replies.fail(cause)
@@ -407,7 +408,7 @@ function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, 
 		// Without a login, the type of its result is void.
 		const isResult = (result: Login | undefined): result is Login => !login || result === loginResult
 		if (login) {
-			const next = Effect.fn('Rpc.next')(function* <A extends Input>(schema: Schema.Codec<A, unknown>) {
+			const next = Effect.fn('Session.next')(function* <A extends Input>(schema: Schema.Codec<A, unknown>) {
 				const accepts = Schema.is(schema)
 				for (const [index, { input, used }] of skipped.entries()) {
 					if (!used && accepts(input)) {
@@ -435,7 +436,7 @@ function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, 
 			return yield* Effect.die(new Error('The login has no result.'))
 		}
 		const arrivals = makeSubscribers<Arrival<Input>>()
-		const session: RpcSession<Input, Output, Login> = {
+		const session: LiveSession<Input, Output, Login> = {
 			...commands,
 			receive: receiveFrom(arrivals),
 			address: transport.key,
@@ -489,9 +490,9 @@ function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, 
 	})
 }
 
-// Describe a remote once. `yield* RemoteSession` is the live session, for domains that a supervisor starts.
+// Describe a remote once. `yield* RemoteSession` is the live session, for domains that run while it is connected.
 // `RemoteSession.send` and the others work anywhere, and use the session that is open at that moment.
-const SessionClass =
+const Service =
 	<Self>() =>
 	<const Id extends string, Input, Output, Login = void, C = never, L = never>(
 		id: Id,
@@ -515,8 +516,8 @@ const SessionClass =
 			Effect.flatMap(({ current }) => SubscriptionRef.get(current)),
 			Effect.flatMap((live) => (Option.isSome(live) ? Effect.succeed(live.value.session) : offline)),
 		)
-		return class extends Context.Service<Self, RpcSession<Input, Output, Login>>()(id) {
-			static readonly tag: Context.Key<Self, RpcSession<Input, Output, Login>> = this
+		return class extends Context.Service<Self, LiveSession<Input, Output, Login>>()(id) {
+			static readonly tag: Context.Key<Self, LiveSession<Input, Output, Login>> = this
 			/** Uses the current session. Fails with ConnectionError while offline. */
 			static readonly send = (command: Output) => Effect.flatMap(current, (session) => session.send(command))
 			static readonly request = <A extends Input>(command: Output, options: ReplyOptions<A>) =>
@@ -529,9 +530,9 @@ const SessionClass =
 			 * a reconnect, and everybody who follows the same key shares it. None while the value is not known.
 			 */
 			static readonly subscription = <Key, A extends Input, E extends Message>(
-				describe: (session: RpcSession<Input, Output, Login>, key: Key) => RemoteValue<A, E>,
+				describe: (session: LiveSession<Input, Output, Login>, key: Key) => RemoteValue<A, E>,
 			): Effect.Effect<(key: Key) => Stream.Stream<Option.Option<A>>, never, ModuleContext | Scope.Scope> => {
-				const lookup = Effect.fn('Rpc.subscription')(function* (key: Key) {
+				const lookup = Effect.fn('Session.subscription')(function* (key: Key) {
 					const { current } = yield* hub
 					const value = yield* SubscriptionRef.make(Option.none<A>())
 					yield* SubscriptionRef.changes(current).pipe(
@@ -558,13 +559,22 @@ const SessionClass =
 				const transport = Option.isOption(target) ? target : Option.some(target)
 				const dependsOn = yield* protocol.dependsOn ?? Effect.void
 				const shared = yield* hub
-				return Option.map(transport, (transport): Attempt<RpcSession<Input, Output, Login>, L> => ({
+				return Option.map(transport, (transport): Attempt<LiveSession<Input, Output, Login>, L> => ({
 					identity: [transport.key, transport.target, dependsOn],
 					open: open(transport, shared),
 					openTimeout: Duration.sum(connectTimeout, protocol.loginTimeout ?? defaultLoginTimeout),
 				}))
 			})
+			/**
+			 * Connects when the settings allow it, and reconnects when needed. These domains run as long as each
+			 * session lasts, and get it with `yield*`. List it with the other domains of the module.
+			 */
+			static readonly whileConnected = <D extends readonly Mountable<unknown>[] = readonly []>(domains?: D) =>
+				whileConnected({ tag: this.tag, attempt: this.attempt }, domains)
 		}
 	}
 
-export const Rpc = { Session: SessionClass }
+export const Session = {
+	/** Describes a remote: how to connect, how to log in, and the messages in both directions. */
+	Service,
+}

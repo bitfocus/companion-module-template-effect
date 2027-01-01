@@ -1,8 +1,8 @@
 import type { Socket } from 'effect/socket'
 import { InstanceBase, type InstanceBaseOptions, type JsonObject } from '@companion-module/base'
-import { Effect, Layer, ManagedRuntime, Predicate, SubscriptionRef } from 'effect'
+import { Effect, Layer, ManagedRuntime, Predicate, type Scope, SubscriptionRef } from 'effect'
 import { webSocketConstructor } from './connection.ts'
-import type { DomainServices } from './domain.ts'
+import { type DomainServices, type Mountable, mount } from './domain.ts'
 import type { DomainRegistry } from './domain-registry.ts'
 import { configFields, type Form } from './fields.ts'
 import type { ModuleStatus } from './module-status.ts'
@@ -16,30 +16,57 @@ import {
 	type ConfigDependency,
 } from './settings.ts'
 import { DefaultSend, type SendStrategy } from './send.ts'
-import { ModuleBase, type Make } from './module-base.ts'
+import { HostHooks, ModuleBase } from './module-base.ts'
 import { toUpgradeScript, type Upgrade } from './upgrades.ts'
 
-export type Runtime = DomainServices | DomainRegistry | Socket.WebSocketConstructor
-type Definition<S extends Form, R> = {
+// What a module can use without providing it.
+export type Runtime = Exclude<DomainServices, Scope.Scope> | DomainRegistry | HostHooks | Socket.WebSocketConstructor
+type Base<S extends Form> = Runtime | ConfigDependency<S>
+
+interface Options<S extends Form> {
 	readonly config: ConfigSource<S>
-	readonly make: Make<R | ConfigDependency<S>>
 	readonly upgrades?: readonly Upgrade[]
 	readonly options?: Partial<InstanceBaseOptions>
 	// When variables are sent, for domains that do not choose themselves. Defaults to at most every 50 ms.
 	readonly send?: SendStrategy
 }
+/** A module that is ready to run. */
+export interface ModuleDefinition<S extends Form> extends Options<S> {
+	readonly main: Layer.Layer<never, never, Base<S>>
+}
+
+interface Parts<S extends Form, Services> {
+	/** Live as long as the module. They are listed in this order. */
+	readonly domains?: readonly Mountable<Base<S> | NoInfer<Services>>[]
+	/** The services that the domains share. Tests can replace them. */
+	readonly layer: Layer.Layer<Services, never, Base<S>>
+}
+
+/** Describes a module. */
+function make<S extends Form, Services>(module: Options<S> & Parts<S, Services>): ModuleDefinition<S>
+function make<S extends Form>(module: Options<S> & Omit<Parts<S, never>, 'layer'>): ModuleDefinition<S>
+function make<S extends Form, Services>({
+	domains = [],
+	layer,
+	...options
+}: Options<S> & Partial<Parts<S, Services>>): Options<S> & {
+	readonly main: Layer.Layer<never, never, Base<S> | Services>
+} {
+	const main = Layer.effectDiscard(mount<Base<S> | Services>(domains))
+	return { ...options, main: layer ? Layer.provide(main, layer) : main }
+}
 
 export const Module = {
 	configValues,
 	currentConfig,
-	define<S extends Form, R extends Runtime>(spec: Definition<S, R>): Definition<S, R> {
-		return spec
-	},
+	make,
+	http: HostHooks.http,
+	recording: HostHooks.recording,
 }
 
-export function toCompanion<S extends Form>(spec: Definition<S, Runtime>) {
+export function toCompanion<S extends Form>(spec: ModuleDefinition<S>) {
 	const { config } = spec
-	const make = spec.send ? spec.make.pipe(Effect.provideService(DefaultSend, spec.send)) : spec.make
+	const main = spec.send ? spec.main.pipe(Layer.provide(Layer.succeed(DefaultSend, spec.send))) : spec.main
 	class Instance extends InstanceBase {
 		constructor(internal: unknown) {
 			super(internal)
@@ -51,7 +78,7 @@ export function toCompanion<S extends Form>(spec: Definition<S, Runtime>) {
 		readonly #api = ModuleApi.layer(this, this.#run)
 		readonly #runtime: ManagedRuntime.ManagedRuntime<ModuleApi | ModuleStatus | ModuleBase, never> =
 			ManagedRuntime.make(
-				ModuleBase.layer(config, make, this.#settings).pipe(
+				ModuleBase.layer(config, main, this.#settings).pipe(
 					Layer.provide(webSocketConstructor),
 					Layer.provideMerge(this.#api),
 				),
@@ -62,7 +89,7 @@ export function toCompanion<S extends Form>(spec: Definition<S, Runtime>) {
 
 		init(config: JsonObject, _isFirstInit = false, secrets?: JsonObject) {
 			return this.#runtime.runPromise(
-				ModuleBase.use(({ http, recording, configure }) => {
+				ModuleBase.use(({ hooks: { http, recording }, configure }) => {
 					this.handleHttpRequest = http && ((request) => this.#run(Effect.suspend(() => http(request))))
 					this.handleStartStopRecordActions =
 						recording &&

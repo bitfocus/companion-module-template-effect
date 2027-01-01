@@ -1,19 +1,20 @@
-import { Effect } from 'effect'
-import { Domain, Module, Session } from '../../../src/module-api/index.ts'
+import { Layer } from 'effect'
+import { Module } from '../../../src/module-api/index.ts'
 import { ConfigValues } from './config.ts'
 import { controls } from './domains/controls.ts'
 import { Selection } from './domains/selection.ts'
 import { sync } from './domains/sync.ts'
-import { Hub } from './hub/state.ts'
 import { Videohub } from './hub/session.ts'
+import { Hub } from './hub/state.ts'
 
-export const make = Effect.all(
-	[
+export default Module.make({
+	config: ConfigValues,
+	// What the hub has reported, and what is selected.
+	layer: Layer.mergeAll(Hub.layer, Selection.layer),
+	domains: [
 		// Stays while the hub is offline, with the ports it had last time.
-		Domain.mount([controls]),
-		Session.supervise({ rpc: Videohub, domains: [sync] }),
+		controls,
+		// Keeps the state of the hub up to date during each connection.
+		Videohub.whileConnected([sync]),
 	],
-	{ discard: true },
-).pipe(Effect.provideServiceEffect(Hub, Hub.make), Effect.provideServiceEffect(Selection, Selection.make))
-
-export default Module.define({ config: ConfigValues, make })
+})

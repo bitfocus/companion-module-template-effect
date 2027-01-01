@@ -2,7 +2,8 @@ import type {
 	CompanionActionDefinition,
 	CompanionActionContext,
 	CompanionActionCallbackContext,
-	CompanionFeedbackDefinition,
+	CompanionBooleanFeedbackDefinition,
+	CompanionValueFeedbackDefinition,
 } from '@companion-module/base'
 import { Context, Duration, Effect, type Scope } from 'effect'
 import type { ModuleStatus } from './module-status.ts'
@@ -24,7 +25,8 @@ type Handler<T> = T extends (event: infer E, context: infer C) => infer A
 	: T
 type Lift<D> = { [K in keyof D]: K extends 'learnTimeout' ? Duration.Duration : Handler<D[K]> }
 export type ActionDefinition = Lift<CompanionActionDefinition>
-export type FeedbackDefinition = Lift<CompanionFeedbackDefinition>
+type SdkFeedback = CompanionBooleanFeedbackDefinition | CompanionValueFeedbackDefinition
+export type FeedbackDefinition = Lift<CompanionBooleanFeedbackDefinition> | Lift<CompanionValueFeedbackDefinition>
 
 function callback<E, A>(run: Run, program: (event: E) => Callback<A>) {
 	return (event: E, context: { signal: AbortSignal }) =>
@@ -77,7 +79,7 @@ export function actionCallback(run: Run, action: ActionDefinition): CompanionAct
 		: { ...definition, callback: withAction(run, action.callback) }
 }
 
-export function feedbackCallback(run: Run, feedback: FeedbackDefinition): CompanionFeedbackDefinition {
+export function feedbackCallback(run: Run, feedback: FeedbackDefinition): SdkFeedback {
 	const { learn, learnTimeout, unsubscribe } = feedback
 	const hooks = {
 		learnTimeout: learnTimeout && Duration.toMillis(learnTimeout),
@@ -90,8 +92,6 @@ export function feedbackCallback(run: Run, feedback: FeedbackDefinition): Compan
 		case 'boolean':
 			return { ...feedback, ...hooks, callback: callback(run, feedback.callback) }
 		case 'value':
-			return { ...feedback, ...hooks, callback: callback(run, feedback.callback) }
-		case 'advanced':
 			return { ...feedback, ...hooks, callback: callback(run, feedback.callback) }
 	}
 }

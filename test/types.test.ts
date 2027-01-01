@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Effect, Schema } from 'effect'
+import { Effect, Schema, Stream } from 'effect'
 import { ConfigValues } from '../src/config.ts'
 import { RemoteSession } from '../src/remote-session.ts'
 import { counter } from '../src/domains/counter.ts'
@@ -58,8 +58,8 @@ await test('presets can only use controls and variables that exist, with the opt
 			off: action({ name: 'Off', run: () => Effect.void }),
 		},
 		feedbacks: {
-			lit: feedback({ name: 'Lit', style: { bgcolor: 1 }, when: () => Effect.succeed(true) }),
-			level: value({ name: 'Level', result: Schema.Int, read: () => Effect.succeed(1) }),
+			lit: feedback({ name: 'Lit', style: { bgcolor: 1 }, when: Stream.make(true) }),
+			level: value({ name: 'Level', result: Schema.Int, from: Stream.make(1) }),
 		},
 	}
 	const button = { name: 'Button', text: '' }
@@ -115,5 +115,5 @@ await test('presets can only use controls and variables that exist, with the opt
 	]
 	assert.equal(domains.length, 5)
 	// @ts-expect-error -- The value does not match its schema.
-	assert.ok(value({ name: 'Level', result: Schema.Int, read: () => Effect.succeed('high') }))
+	assert.ok(value({ name: 'Level', result: Schema.Int, from: Stream.make('high') }))
 })

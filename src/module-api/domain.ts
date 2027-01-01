@@ -17,27 +17,38 @@ import {
 	type Installed,
 	type Reaction,
 } from './domain-registry.ts'
-import { CreatedVariables, withLabel, type VariableSchema, type Variables } from './domain-variables.ts'
+import {
+	CreatedVariables,
+	variables as makeVariables,
+	withLabel,
+	type VariableSchema,
+	type Variables,
+} from './domain-variables.ts'
+import { type ButtonHost, follow } from './follow.ts'
 import { Json } from './json.ts'
 import { ModuleApi } from './module-api.ts'
 import { ModuleContext } from './module-context.ts'
 
 type NoFields = Schema.Struct<{}>
 const noFields: NoFields = Schema.Struct({})
+const presetColors = { text: 0xffffff, background: 0x142338 } as const
 
 interface Message {
 	readonly message: string
 }
 // The event is missing when a test calls a control directly.
 type Run<Input, Output, Event, E, R> = (input: Input, event?: Omit<Event, 'options'>) => Effect.Effect<Output, E, R>
+type Follow<Input, Output, E, R> = (
+	input: Input,
+	event?: Omit<CompanionFeedbackInfo, 'options'>,
+) => Stream.Stream<Output, E, R>
 
 // What a control needs from the domain it is mounted in.
-interface Host {
+interface Host extends ButtonHost {
 	// Actions can use a session that opens later, through the module they belong to.
 	readonly module: ModuleContext['Service']
 	// The next action of the same button can use the variables, so they must be up to date by then.
 	readonly sendChanges: Effect.Effect<void>
-	readonly lifetime: Scope.Scope
 	readonly callbacks: Scope.Scope
 }
 
@@ -51,11 +62,11 @@ export interface Action<Input, E = Message, R = DomainServices | ActionContext> 
 }
 export interface Feedback<Input, E = Message, R = DomainServices> extends Control<Input> {
 	readonly style: CompanionFeedbackButtonStyleResult
-	when(input: Input, event?: Omit<CompanionFeedbackInfo, 'options'>): Effect.Effect<boolean, E, R>
+	when(input: Input, event?: Omit<CompanionFeedbackInfo, 'options'>): Stream.Stream<boolean, E, R>
 	install(host: Host, id: string): FeedbackDefinition
 }
 export interface Value<Input, Result = unknown, E = Message, R = DomainServices> extends Control<Input> {
-	read(input: Input, event?: Omit<CompanionFeedbackInfo, 'options'>): Effect.Effect<Result, E, R>
+	from(input: Input, event?: Omit<CompanionFeedbackInfo, 'options'>): Stream.Stream<Result, E, R>
 	install(host: Host, id: string): FeedbackDefinition
 }
 
@@ -132,7 +143,28 @@ export function action<
 	}
 }
 
-/** Changes the look of a button while `when` is true. */
+const followed = <Input, Result, Output, E extends Message, R>(
+	host: Host,
+	id: string,
+	{
+		source,
+		...control
+	}: Omit<Parameters<typeof follow<Input, Result, Output, E, R>>[2], 'source'> & {
+		readonly source: Follow<Input, Result, E, R>
+	},
+) =>
+	follow(host, id, {
+		...control,
+		source: (input, event) => source(input, event).pipe(Stream.provideService(ModuleContext, host.module)),
+	})
+const perButton = <Input, Output, E, R>(
+	source: Stream.Stream<Output, E, R> | Follow<Input, Output, E, R>,
+): Follow<Input, Output, E, R> => (Stream.isStream(source) ? () => source : source)
+
+/**
+ * Changes the look of a button while `when` is true. It is false until the first value arrives.
+ * With options, `when` starts a stream for each button. It stops when the button is removed.
+ */
 export function feedback<
 	S extends Form = NoFields,
 	E extends Message = never,
@@ -141,9 +173,10 @@ export function feedback<
 	readonly name: string
 	readonly options?: S
 	readonly style: CompanionFeedbackButtonStyleResult
-	readonly when: Run<S['Type'], boolean, CompanionFeedbackInfo, E, R>
+	readonly when: Stream.Stream<boolean, E, R> | Follow<S['Type'], boolean, E, R>
 }): Feedback<S['Type'], E, R> {
-	const { name, style, when, options = noFields } = control
+	const { name, style, options = noFields } = control
+	const when = perButton(control.when)
 	return {
 		style,
 		when,
@@ -153,12 +186,12 @@ export function feedback<
 			name,
 			options: feedbackFields(options),
 			defaultStyle: style,
-			callback: callback(host, id, { options, run: when, fallback: false, encode: Effect.succeed }),
+			...followed(host, id, { options, source: when, fallback: false, encode: Effect.succeed }),
 		}),
 	}
 }
 
-/** Gives a button a value to work with. */
+/** Gives a button a value to work with. It is null until the first one arrives. */
 export function value<
 	Result,
 	S extends Form = NoFields,
@@ -168,17 +201,18 @@ export function value<
 	readonly name: string
 	readonly options?: S
 	readonly result: Schema.Codec<Result, unknown>
-	readonly read: Run<S['Type'], Result, CompanionFeedbackInfo, E, R>
+	readonly from: Stream.Stream<Result, E, R> | Follow<S['Type'], Result, E, R>
 }): Value<S['Type'], Result, E, R> {
-	const { name, result, read, options = noFields } = control
+	const { name, result, options = noFields } = control
+	const from = perButton(control.from)
 	return {
-		read,
+		from,
 		encodeOptions: Json.object(options),
 		install: (host, id) => ({
 			type: 'value',
 			name,
 			options: feedbackFields(options),
-			callback: callback(host, id, { options, run: read, fallback: null, encode: Json.encode(result) }),
+			...followed(host, id, { options, source: from, fallback: null, encode: Json.encode(result) }),
 		}),
 	}
 }
@@ -255,22 +289,28 @@ export function domain({
 	const install = Effect.gen(function* () {
 		const lifetime = yield* Effect.scope
 		const api = yield* ModuleApi
+		// A domain without variables still has buttons to check.
+		const outbox = variables ?? (yield* makeVariables(noFields))
 		const host: Host = {
 			module: yield* ModuleContext,
-			sendChanges: variables?.flush ?? Effect.void,
+			sendChanges: outbox.flush,
+			check: (buttonId) => outbox.check(buttonId),
 			lifetime,
 			callbacks: Option.getOrElse(yield* CallbackScope, () => lifetime),
 		}
-		const connect = variables?.connect({
+		const connect = outbox.connect({
 			api,
 			// An action can outlive its controls. The rebuilt ones own these variables now.
 			isOpen: () => !Predicate.isTagged(lifetime.state, 'Closed'),
 		})
+		// The buttons were following the controls that these replace.
+		const [first, ...rest] = Object.keys(feedbacks)
+		const ask = first === undefined ? Effect.void : api.checkFeedbacks(first, ...rest)
 		return {
 			name,
 			definitions,
-			// Reactions start in order, so the last one sends all initial values together.
-			reactions: variables && connect ? [connect, ...reactions, variables.flush] : reactions,
+			// Reactions start in order, so the last ones send all initial values together.
+			reactions: [connect, ...reactions, outbox.flush, ask],
 			actions: Record.map(actions, (control, id) => control.install(host, id)),
 			feedbacks: Record.map(feedbacks, (control, id) => control.install(host, id)),
 			variables: Record.map(variables?.schema.fields ?? {}, (field, id) => ({
@@ -293,8 +333,8 @@ export function domain({
 						style: {
 							text: withLabel(text, label),
 							size: 'auto',
-							color: 0xffffff,
-							bgcolor: 0x142338,
+							color: presetColors.text,
+							bgcolor: presetColors.background,
 							show_topbar: false,
 						},
 						steps: [{ down: [{ actionId: press.id, options }], up: [] }],

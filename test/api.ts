@@ -48,6 +48,7 @@ export function testApi(
 					...api,
 					log: () => Effect.void,
 					checkFeedbacks: () => Effect.void,
+					checkFeedbacksById: () => Effect.void,
 					...overrides,
 				}),
 			),

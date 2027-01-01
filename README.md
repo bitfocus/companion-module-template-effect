@@ -23,7 +23,7 @@ export const discovery = domain({
 })
 ```
 
-[Run the example](#run-the-example) · [Find your way around](#find-your-way-around) · [Domains](#domains) · [Variables](#variables) · [Settings](#settings) · [Sessions](#sessions) · [Statuses and logs](#statuses-and-logs) · [Tests](#tests) · [Publish](#check-and-publish)
+[Run the example](#run-the-example) · [Find your way around](#find-your-way-around) · [Domains](#domains) · [Feedbacks](#feedbacks) · [Variables](#variables) · [Settings](#settings) · [Sessions](#sessions) · [Statuses and logs](#statuses-and-logs) · [Tests](#tests) · [Publish](#check-and-publish)
 
 ## Run the example
 
@@ -43,9 +43,12 @@ Set **Manual source count** to 4 to try the source selector offline. The [module
 | [src/main.ts](src/main.ts)                     | What the module consists of                                            |
 | [src/config.ts](src/config.ts)                 | The settings form                                                      |
 | [src/remote-session.ts](src/remote-session.ts) | Where the remote is, and the messages it sends and understands         |
+| [src/colors.ts](src/colors.ts)                 | The colors that buttons use                                            |
 | [src/domains](src/domains)                     | Actions, feedbacks, variables and presets, one file per topic          |
 | [src/upgrades.ts](src/upgrades.ts)             | Migrations for buttons people have already saved                       |
 | [src/module-api](src/module-api)               | The adapter around the Companion SDK. You should not need to change it |
+
+[The Videohub example](examples/videohub/README.md) is a complete module for a real device. Delete `examples` when you do not need it.
 
 `main.ts` describes the whole module:
 
@@ -53,7 +56,7 @@ Set **Manual source count** to 4 to try the source selector offline. The [module
 export const make = Effect.all(
 	[
 		// Always available, so buttons can be edited while the remote is offline.
-		Domain.mount([counter, sources, discovery]),
+		Domain.mount([counter, sources, tally, discovery]),
 		// Starts with each session, and stops when it ends.
 		Session.supervise({ rpc: RemoteSession, domains: [saveInventory, activity] }),
 	],
@@ -73,7 +76,7 @@ const Level = Schema.Struct({ level: Field.integer({ label: 'Level', min: 0, max
 
 export const lamp = Effect.gen(function* () {
 	const state = yield* variables(State)
-	const set = (level: number) => Effect.andThen(state.update({ level }), state.refresh('lit'))
+	const set = (level: number) => state.update({ level })
 
 	return domain({
 		name: 'Lamp',
@@ -85,12 +88,8 @@ export const lamp = Effect.gen(function* () {
 		feedbacks: {
 			lit: feedback({
 				name: 'Lamp is on',
-				style: { bgcolor: 0xffcc00 },
-				when: () =>
-					Effect.map(
-						state.read('level'),
-						Option.exists((level) => level > 0),
-					),
+				style: { bgcolor: Color.green },
+				when: state.changes('level').pipe(Stream.map(({ level }) => level > 0)),
 			}),
 		},
 		presets: {
@@ -101,29 +100,84 @@ export const lamp = Effect.gen(function* () {
 })
 ```
 
-| Part                   | Purpose                                                                                                |
-| ---------------------- | ------------------------------------------------------------------------------------------------------ |
-| `action`               | `run` does something when a button is pressed                                                          |
-| `feedback`             | Changes the look of a button while `when` is true                                                      |
-| `value`                | `read` returns a value for the button to work with. It must match the `result` schema                  |
-| `options`              | The form fields of a control. Its input is validated and typed from the schema                         |
-| `presets`              | Ready-made buttons. `press` names an action, and `when` a `feedback`                                   |
-| `reactions`            | Effects that start with the domain, to set initial values or follow a stream. They stop when it closes |
-| `state.refresh('lit')` | Asks Companion to check those feedbacks again, after the variables have been sent                      |
+| Part        | Purpose                                                                                                |
+| ----------- | ------------------------------------------------------------------------------------------------------ |
+| `action`    | `run` does something when a button is pressed                                                          |
+| `feedback`  | Changes the look of a button while `when` is true                                                      |
+| `value`     | Gives a button the latest value of `from`. It must match the `result` schema                           |
+| `options`   | The form fields of a control. Its input is validated and typed from the schema                         |
+| `presets`   | Ready-made buttons. `press` names an action, and `when` a `feedback`                                   |
+| `reactions` | Effects that start with the domain, to set initial values or follow a stream. They stop when it closes |
 
 [The counter](src/domains/counter.ts) uses all of them.
 
 **When the device decides which controls exist,** build them with `Domain.dynamic(stream, build)`, as [the sources](src/domains/sources.ts) do. Keep state that has to survive a rebuild outside `build`. An action that is already running finishes, but it can no longer change variables.
 
+## Feedbacks
+
+A feedback is a subscription to a value. `when` is a stream of true and false, and `from` in a `value` is a stream of values. With options, it is a function that starts a stream for each button:
+
+```ts
+sourceSelected: feedback({
+	name: 'Source selected',
+	options,
+	style: { bgcolor: Color.blue },
+	when: ({ source }) => SubscriptionRef.changes(selected).pipe(Stream.map(Option.contains(source))),
+})
+```
+
+Any stream can drive it:
+
+| To follow                                      | Use                                                           |
+| ---------------------------------------------- | ------------------------------------------------------------- |
+| Variables                                      | `state.changes('level', 'muted')`                             |
+| Settings                                       | `changes` of `yield* ConfigValues.select(...)`                |
+| State that is not a variable                   | `SubscriptionRef.changes(ref)`                                |
+| One of many, such as the source on an output   | `follow(key)` of a `LiveMap`                                  |
+| A value that the remote reports when asked     | [`RemoteSession.subscription`](#follow-a-value-on-the-remote) |
+| A value that is fetched and updated separately | [`Live.from`](#fetch-first-then-follow)                       |
+| Something that has to be polled                | `Stream.fromEffectRepeat` with `Stream.schedule`              |
+| Several of these                               | `Stream.zipLatestWith` or `Stream.merge`                      |
+
+- **Follow only what the button shows.** With a `LiveMap`, a change to one output wakes only the buttons for that output. With a whole list in one `SubscriptionRef`, every change wakes every button:
+
+    ```ts
+    // Made once with: yield* LiveMap.make<OutputId, InputId>()
+    // Updated with: routes.set([[output, input]])
+    when: ({ input, output }) => routes.follow(output).pipe(Stream.map(Option.contains(input)))
+    ```
+
+- Companion hears only about the buttons whose result changed, after the variables that changed with them.
+- The stream stops when the button is removed or its domain closes. It starts again when somebody edits the options.
+- Until the first value arrives, a `feedback` is false and a `value` is null. A `PubSub` or plain messages have no current value, so a new button would wait for the next one. Keep such state in variables or a `LiveMap`, or fetch the first value with `Live.from`.
+- A stream that fails logs a warning, turns the button off and is started again with increasing delays.
+
+### Fetch first, then follow
+
+`Live.from` follows a value that you fetch from one place and get updates for from another, such as an HTTP request and a `PubSub`:
+
+```ts
+when: ({ input }) =>
+	Live.from({
+		initial: fetchMute(input), // any Effect
+		updates: Stream.fromPubSub(mutes).pipe(Stream.filter((mute) => mute.input === input)),
+	}).pipe(Stream.map(({ on }) => on))
+```
+
+It listens before it fetches, so nothing is missed in between. An update that arrives during the fetch is shown at once, and the fetched value is dropped. If the fetch fails before any update, the stream fails and the feedback tries again.
+
+When both come from a session, use [`RemoteSession.subscription`](#follow-a-value-on-the-remote) instead. It also shares one subscription between buttons, and starts again after a reconnect.
+
 ## Variables
 
-`variables(schema)` creates typed variables. They remember their latest values, so they can also hold the state of the domain. Return them as `variables`, or Companion never sees them.
+`variables(schema)` creates typed variables. They remember their latest values, so they can also hold the state of the domain. Return them as `variables`, or Companion never sees them. `state.text('level')` shows one in the text of a preset, and `variableText('level')` one from another domain.
 
 ```ts
 state.update({ level: 5 }) // some of the values
 state.update(({ level = 0 }) => ({ level: level + 1 })) // from the current value, with nothing in between
 state.publish({ level: 5, muted: false }) // every value
 state.read('level') // one value
+state.changes('level', 'muted') // a stream, starting with the current values once both are set
 state.get // all values, once each has been set
 ```
 
@@ -217,6 +271,37 @@ It fails after 5 seconds without one, or after its `timeout`. Without `matching`
 
 Handle messages quickly, because a slow subscriber slows the remote down for everybody. One that is stuck for a second loses its oldest messages.
 
+### Follow a value on the remote
+
+Many remotes report a value only after you subscribe to it, and you have to fetch the current one yourself. [The tally](src/domains/tally.ts) describes that once for every source:
+
+```ts
+const watch =
+	yield *
+	RemoteSession.subscription((session, source: SourceId) => {
+		const matching = (tally: Tally) => tally.source === source
+		return {
+			subscribe: session.send({ command: 'watchTally', source }),
+			initial: session.request({ command: 'getTally', source }, { reply: Tally, matching }),
+			updates: Tally,
+			matching,
+			unsubscribe: session.send({ command: 'unwatchTally', source }),
+		}
+	})
+```
+
+`watch(source)` is then a stream for a feedback:
+
+```ts
+when: ({ source }) => watch(source).pipe(Stream.map(Option.exists(({ live }) => live)))
+```
+
+- It is `None` until the value is known, and again while the remote is offline.
+- It subscribes and fetches again after every reconnect.
+- Buttons that follow the same source share one subscription. It ends a second after the last one is gone.
+- It listens before it asks, and an update from before the reply never replaces it.
+- Everything except `updates` is optional. If the reply to the subscription already has the value, make that request `initial` and leave out `subscribe`.
+
 ### Connect
 
 `connect` returns a transport, or `Option.none()` to stay offline. The session reconnects when it leads somewhere else.
@@ -260,7 +345,7 @@ class Mixer extends Rpc.Session<Mixer>()('example/Mixer', {
 
 - Lost connections are retried with increasing delays.
 - A failed login waits until the settings are saved again. So does an address that cannot be valid. HTTP status 401 and 403 and close codes 1008, 4401 and 4403 count as a failed login. HTTP status 400, 404 and 426 and close codes 1002 and 1003 count as wrong settings.
-- WebSockets are pinged every 15 seconds, so a remote that vanished is noticed. For TCP, add a command that it answers: `heartbeat: { every: Duration.seconds(10), command: 'PING' }`.
+- WebSockets are pinged every 15 seconds, so a remote that vanished is noticed. For TCP, add a command that it answers: `heartbeat: { every: Duration.seconds(10), command: 'PING' }`. If its reply looks like the one to a request, name it with `reply`, so the two are never mixed up.
 - Messages that do not match the schema are skipped and logged with the reason.
 
 ## Statuses and logs
@@ -293,7 +378,7 @@ const program = Effect.gen(function* () {
 	const { actions, feedbacks, variables } = yield* lamp
 	yield* actions.dim.run({ level: 40 })
 	assert.deepEqual(yield* variables.read('level'), Option.some(40))
-	assert.equal(yield* feedbacks.lit.when({}), true)
+	assert.deepEqual(yield* Stream.runHead(feedbacks.lit.when({})), Option.some(true))
 })
 await Effect.runPromise(program.pipe(Effect.scoped))
 ```

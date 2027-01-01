@@ -65,7 +65,6 @@ export interface Settings<C> extends Selection<C> {
 export function configValues<S extends Form>(schema: ConfigEffect<S>) {
 	return class ConfigValues extends Context.Service<ConfigValues, Settings<S['Type']>>()('companion/ConfigValues') {
 		static readonly schema = schema
-		/** Follows part of the settings. */
 		/** Reads part of the settings now. Fails while they are invalid. */
 		static readonly read = <A>(selector: (config: S['Type']) => A) =>
 			this.use((settings) =>
@@ -81,6 +80,7 @@ export function configValues<S extends Form>(schema: ConfigEffect<S>) {
 					}),
 				),
 			)
+		/** Follows part of the settings. */
 		static readonly select = <A>(selector: (config: S['Type']) => A) =>
 			this.use((settings) => Effect.succeed(settings.select(selector)))
 	}

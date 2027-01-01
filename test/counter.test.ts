@@ -48,10 +48,10 @@ await test('a domain can be tested on its own, without Companion', async () => {
 		}
 		yield* actions.add.run({ amount: 2 })
 		assert.deepEqual(yield* variables.get, Option.some({ count: 2, target: 3 }))
-		assert.equal(yield* feedbacks.remaining.read({}), 1)
-		assert.equal(yield* feedbacks.atTarget.when({}), false)
+		assert.deepEqual(yield* Stream.runHead(feedbacks.remaining.from({})), Option.some(1))
+		assert.deepEqual(yield* Stream.runHead(feedbacks.atTarget.when({})), Option.some(false))
 		yield* actions.add.run({ amount: 5 })
-		assert.equal(yield* feedbacks.atTarget.when({}), true)
+		assert.deepEqual(yield* Stream.runHead(feedbacks.atTarget.when({})), Option.some(true))
 		yield* actions.reset.run({})
 		assert.deepEqual(yield* variables.get, Option.some({ count: 0, target: 3 }))
 	})

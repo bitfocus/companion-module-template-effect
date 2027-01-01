@@ -4,7 +4,8 @@ const capacity = 256
 const patience = Duration.seconds(1)
 
 interface Subscriber<Item, E> {
-	readonly offer: (item: Item) => Effect.Effect<void>
+	// Nothing to run when there was room, which keeps thousands of subscribers cheap.
+	readonly offer: (item: Item) => Effect.Effect<void> | undefined
 	readonly fail: (cause: Cause.Cause<E>) => Effect.Effect<unknown>
 }
 
@@ -37,17 +38,16 @@ export function makeSubscribers<Item, E = never>() {
 				),
 			)
 		const subscriber: Subscriber<Item, E> = {
-			offer: (item) =>
-				Effect.suspend(() => {
-					if (!accepts(item)) {
-						return Effect.void
-					}
-					if (Queue.offerUnsafe(items, item)) {
-						behind = false
-						return Effect.void
-					}
-					return behind ? replaceOldest(item) : waitForRoom(item)
-				}),
+			offer: (item) => {
+				if (!accepts(item)) {
+					return undefined
+				}
+				if (Queue.offerUnsafe(items, item)) {
+					behind = false
+					return undefined
+				}
+				return behind ? replaceOldest(item) : waitForRoom(item)
+			},
 			// Items that already arrived are handed out before the failure.
 			fail: (cause) => Queue.failCause(items, cause),
 		}
@@ -60,7 +60,11 @@ export function makeSubscribers<Item, E = never>() {
 
 	return {
 		queue,
-		publish: (item: Item) => Effect.forEach([...subscribers], ({ offer }) => offer(item), { discard: true }),
+		publish: (item: Item) =>
+			Effect.suspend(() => {
+				const waiting = [...subscribers].flatMap(({ offer }) => offer(item) ?? [])
+				return waiting.length ? Effect.all(waiting, { discard: true }) : Effect.void
+			}),
 		fail: (cause: Cause.Cause<E>) => Effect.forEach([...subscribers], ({ fail }) => fail(cause), { discard: true }),
 	}
 }

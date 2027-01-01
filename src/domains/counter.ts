@@ -1,4 +1,5 @@
-import { Effect, Equal, Option, Schema, Semaphore, Stream } from 'effect'
+import { Effect, Option, Schema, Stream } from 'effect'
+import { Color } from '../colors.ts'
 import { Field, domain, action, feedback, value, variables } from '../module-api/index.ts'
 import { Increment, RemoteSession } from '../remote-session.ts'
 import { ConfigValues, amountRange } from '../config.ts'
@@ -27,32 +28,14 @@ class NotConfigured extends Schema.TaggedError<NotConfigured, { readonly brand: 
 export const counter = Effect.gen(function* () {
 	const targets = yield* ConfigValues.select(({ target }) => target)
 	const state = yield* variables(State)
-	const writes = yield* Semaphore.make(1)
-
-	const commit = Effect.fn('Counter.commit')(function* (previous: Option.Option<State>, next: State) {
-		if (Option.isSome(previous) && Equal.equals(previous.value, next)) {
-			return
-		}
-		yield* state.publish(next)
-		if (Option.isNone(previous) || atTarget(previous.value) !== atTarget(next)) {
-			yield* state.refresh('atTarget', 'remaining')
-		} else if (remaining(previous.value) !== remaining(next)) {
-			yield* state.refresh('remaining')
-		}
-	}, Effect.uninterruptible)
-
-	const updateTarget = Effect.fn('Counter.updateTarget')(function* (target: number) {
-		const previous = yield* state.get
-		yield* commit(previous, { count: Option.isSome(previous) ? previous.value.count : 0, target })
-	}, Semaphore.withPermit(writes))
-
+	const progress = state.changes('count', 'target')
+	const updateTarget = (target: number) => state.update(({ count = 0 }) => ({ count, target }))
 	const update = Effect.fn('Counter.update')(function* (change: (count: number) => number) {
-		const previous = yield* state.get
-		if (Option.isNone(previous)) {
+		if (Option.isNone(yield* state.read('target'))) {
 			return yield* new NotConfigured()
 		}
-		yield* commit(previous, { ...previous.value, count: change(previous.value.count) })
-	}, Semaphore.withPermit(writes))
+		yield* state.update(({ count = 0 }) => ({ count: change(count) }))
+	})
 
 	const add = ({ amount }: typeof AddOptions.Type) => update((count) => count + amount)
 
@@ -66,13 +49,13 @@ export const counter = Effect.gen(function* () {
 		feedbacks: {
 			atTarget: feedback({
 				name: 'Count has reached the target',
-				style: { bgcolor: 0x147a44, color: 0xffffff },
-				when: () => state.get.pipe(Effect.map(Option.exists(atTarget))),
+				style: { bgcolor: Color.green, color: Color.white },
+				when: progress.pipe(Stream.map(atTarget)),
 			}),
 			remaining: value({
 				name: 'Amount left to reach the target',
-				result: Schema.NullOr(Schema.Int),
-				read: () => state.get.pipe(Effect.map(Option.map(remaining)), Effect.map(Option.getOrNull)),
+				result: Schema.Int,
+				from: progress.pipe(Stream.map(remaining)),
 			}),
 		},
 		presets: {

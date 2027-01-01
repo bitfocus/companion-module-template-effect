@@ -10,11 +10,15 @@ import { setTimeout as wait } from 'node:timers/promises'
 
 // Changes that do not come from an action are collected for up to 50 ms.
 // Short steps let the module keep up when the machine is busy.
-const sent = async () => {
-	for (let step = 0; step < 12; step++) {
+const pause = async (steps: number) => {
+	for (let step = 0; step < steps; step++) {
 		await wait(10)
 	}
 }
+const sent = () => pause(12)
+
+// A feedback follows a change right after the action that caused it.
+const settled = () => pause(3)
 
 async function connect(t: TestContext, config: { target?: number; url?: string } = {}) {
 	let actions: CompanionActionDefinitions<{
@@ -42,6 +46,7 @@ async function connect(t: TestContext, config: { target?: number; url?: string }
 			Object.assign(values, next)
 		}),
 		checkFeedbacks: t.mock.fn(),
+		checkFeedbacksById: t.mock.fn(),
 		updateStatus: t.mock.fn(),
 	}
 	const instance = new ModuleInstance(host)
@@ -65,16 +70,32 @@ async function connect(t: TestContext, config: { target?: number; url?: string }
 			await actions.reset.callback({ ...event, actionId: 'reset', options: {} }, context)
 		},
 		async remaining() {
+			await settled()
 			assert.ok(feedbacks.remaining && feedbacks.remaining.type === 'value')
 			return feedbacks.remaining.callback(
-				{ ...event, type: 'value', feedbackId: 'remaining', options: {}, previousOptions: null },
+				{
+					...event,
+					id: 'remaining',
+					type: 'value',
+					feedbackId: 'remaining',
+					options: {},
+					previousOptions: null,
+				},
 				{ type: 'feedback', signal },
 			)
 		},
 		async atTarget() {
+			await settled()
 			assert.ok(feedbacks.atTarget)
 			return feedbacks.atTarget.callback(
-				{ ...event, type: 'boolean', feedbackId: 'atTarget', options: {}, previousOptions: null },
+				{
+					...event,
+					id: 'atTarget',
+					type: 'boolean',
+					feedbackId: 'atTarget',
+					options: {},
+					previousOptions: null,
+				},
 				{ type: 'feedback', signal },
 			)
 		},
@@ -114,8 +135,8 @@ await test('actions publish variables and refresh feedback when the target is re
 	assert.equal(counter.values.count, 0)
 	assert.equal(await counter.atTarget(), false)
 	assert.deepEqual(
-		counter.host.checkFeedbacks.mock.calls.map((call) => call.arguments),
-		[[['atTarget', 'remaining']], [['atTarget', 'remaining']], [['atTarget', 'remaining']]],
+		counter.host.checkFeedbacksById.mock.calls.map((call) => call.arguments),
+		[[['atTarget']], [['atTarget']]],
 	)
 })
 
@@ -163,7 +184,7 @@ await test('an already cancelled action cannot change the count', async (t) => {
 	const counter = await connect(t)
 	await assert.rejects(counter.add(1, AbortSignal.abort()))
 	assert.equal(counter.values.count, 0)
-	assert.equal(counter.host.checkFeedbacks.mock.callCount(), 1)
+	assert.equal(counter.host.checkFeedbacksById.mock.callCount(), 0)
 })
 
 await test('destroy releases the runtime and prevents further updates', async (t) => {
@@ -188,7 +209,7 @@ await test('an invalid initial target leaves actions inactive until a valid conf
 	assert.deepEqual(counter.values, {})
 	assert.equal(await counter.remaining(), null)
 	assert.equal(await counter.atTarget(), false)
-	assert.equal(counter.host.checkFeedbacks.mock.callCount(), 0)
+	assert.equal(counter.host.checkFeedbacksById.mock.callCount(), 0)
 	await counter.instance.configUpdated({ target: 2 })
 	await sent()
 	await counter.add(2)
@@ -196,27 +217,30 @@ await test('an invalid initial target leaves actions inactive until a valid conf
 	assert.equal(await counter.atTarget(), true)
 })
 
-await test('each feedback refreshes only when its result changes', async (t) => {
+await test('each feedback is checked only when its own result changes', async (t) => {
 	const counter = await connect(t, { target: 3 })
-	const calls = counter.host.checkFeedbacks.mock
-	calls.resetCalls()
+	const checks = async () => {
+		await sent()
+		const { calls } = counter.host.checkFeedbacksById.mock
+		const ids = calls
+			.flatMap((call) => call.arguments)
+			.flat()
+			.map(String)
+		counter.host.checkFeedbacksById.mock.resetCalls()
+		return ids.toSorted()
+	}
+	assert.equal(await counter.remaining(), 3)
+	assert.equal(await counter.atTarget(), false)
 	await counter.reset()
+	assert.deepEqual(await checks(), [])
 	await counter.add(1)
 	await counter.instance.configUpdated({ target: 3 })
-	await sent()
-	assert.deepEqual(
-		calls.calls.map((call) => call.arguments),
-		[[['remaining']]],
-	)
+	assert.deepEqual(await checks(), ['remaining'])
 	await counter.add(2)
+	assert.deepEqual(await checks(), ['atTarget', 'remaining'])
 	await counter.add(1)
-	assert.equal(await counter.remaining(), 0)
-	assert.equal(calls.callCount(), 2)
+	assert.deepEqual(await checks(), [])
 	await counter.instance.configUpdated({ target: 5 })
-	await sent()
+	assert.deepEqual(await checks(), ['atTarget', 'remaining'])
 	assert.equal(await counter.remaining(), 1)
-	assert.deepEqual(
-		calls.calls.map((call) => call.arguments),
-		[[['remaining']], [['atTarget', 'remaining']], [['atTarget', 'remaining']]],
-	)
 })

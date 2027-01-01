@@ -10,7 +10,19 @@ type Instance = Pick<
 	InstanceType<typeof ModuleInstance>,
 	'init' | 'configUpdated' | 'destroy' | 'getConfigFields' | 'handleStartStopRecordActions' | 'log'
 >
-type Actions = Record<string, { callback: (event: object, context: object) => Promise<unknown> }>
+type Feedbacks = Record<
+	string,
+	{
+		callback: (event: object, context: object) => Promise<unknown>
+		unsubscribe: (event: object, context: object) => unknown
+		options: readonly Option[]
+	}
+>
+type Option = { id: string; choices?: readonly { label: string }[] }
+type Actions = Record<
+	string,
+	{ callback: (event: object, context: object) => Promise<unknown>; options: readonly Option[] }
+>
 
 // Runs a module the way Companion does, and records everything it tells the host.
 export function startModule(t: TestContext, { Instance }: { Instance: new (internal: unknown) => Instance }) {
@@ -19,13 +31,17 @@ export function startModule(t: TestContext, { Instance }: { Instance: new (inter
 	const saved: unknown[] = []
 	const values: Record<string, unknown> = {}
 	const actions: Actions = {}
+	const feedbacks: Feedbacks = {}
+	const checks: string[] = []
 	const instance = new Instance({
 		_isInstanceContext: true,
 		id: 'one',
 		label: 'demo',
 		saveConfig: (config: unknown) => saved.push(config),
 		setActionDefinitions: (next: Actions) => Object.assign(actions, next),
-		setFeedbackDefinitions() {},
+		setFeedbackDefinitions: (next: Feedbacks) => Object.assign(feedbacks, next),
+		checkFeedbacks() {},
+		checkFeedbacksById: (ids: string[]) => checks.push(...ids),
 		setVariableDefinitions() {},
 		setVariableValues: (next: object) => Object.assign(values, next),
 		setPresetDefinitions() {},
@@ -37,8 +53,28 @@ export function startModule(t: TestContext, { Instance }: { Instance: new (inter
 			logs.push(level + ' ' + message)
 		}
 	})
-	const press = (id: string) => actions[id].callback({ actionId: id, options: {}, id: 'a', controlId: 'b' }, {})
-	return { instance, statuses, logs, saved, values, press }
+	const press = (id: string, options: object = {}) =>
+		actions[id].callback({ actionId: id, options, id: 'a', controlId: 'b' }, {})
+	// The option IDs of every action or feedback.
+	const options = (kind: 'actions' | 'feedbacks') =>
+		Object.fromEntries(
+			Object.entries(kind === 'actions' ? actions : feedbacks).map(([id, control]) => [
+				id,
+				control.options.map((option) => option.id),
+			]),
+		)
+	// The labels in a dropdown of an action.
+	const choices = (id: string, field: string) =>
+		actions[id].options.find((option) => option.id === field)?.choices?.map(({ label }) => label)
+	// A button with one feedback. `read` is what Companion does when it is told to check.
+	const button = (feedbackId: string, id: string, options: object) => {
+		const event = { feedbackId, id, controlId: id, options, previousOptions: null }
+		return {
+			read: () => feedbacks[feedbackId].callback(event, {}),
+			remove: () => feedbacks[feedbackId].unsubscribe(event, {}),
+		}
+	}
+	return { instance, statuses, logs, saved, values, checks, press, button, choices, options }
 }
 
 export async function until(check: () => boolean, attempts = 300) {
@@ -84,5 +120,11 @@ export async function tcpServer(t: TestContext, onConnection: (socket: Socket) =
 	})
 	const address = server.address()
 	assert.ok(address && typeof address === 'object')
-	return { port: address.port, sockets }
+	const close = () => {
+		server.close()
+		for (const socket of sockets) {
+			socket.destroy()
+		}
+	}
+	return { port: address.port, sockets, close }
 }

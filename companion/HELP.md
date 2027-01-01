@@ -38,3 +38,11 @@ Press **Request sources** to send `{"command":"requestSources"}` to the server. 
 A server can announce a complete list of sources with a message such as `{"model":"Router Mini","sources":[{"id":2,"label":"Camera"},{"id":7,"label":"Replay"}]}`. The **Select source** action changes the local selection, and **Source selected** highlights the corresponding button. This example does not send routing commands.
 
 Use `$(counter:selectedSource)` for the selected name and `$(counter:source_7)` for the current label of source 7. The server can rename sources by sending the updated list with the same numeric IDs. IDs must be unique integers from 1 to 65535. Send `{"model":"Router Mini","sources":[]}` to remove the source controls.
+
+## Tally
+
+The **Source is live** feedback turns a button red while a source is on air. Add it to any button and enter the **Source ID**.
+
+The module asks the server only for the sources that are in use. For source 7 it sends `{"command":"watchTally","source":7}` and then `{"command":"getTally","source":7}`. The server replies with `{"source":7,"live":true}`, and sends the same kind of message whenever that changes. When the last button for a source is removed, the module sends `{"command":"unwatchTally","source":7}`.
+
+The button is not red while the server is disconnected. The module asks again after it reconnects.

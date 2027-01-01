@@ -3,7 +3,10 @@ import { Field, Module } from './module-api/index.ts'
 
 export const amountRange = { min: 1, max: 9999 }
 const maxSources = 1024
-const SourceId = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 })).pipe(Schema.brand('SourceId'))
+export const SourceId = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 })).pipe(
+	Schema.brand('SourceId'),
+)
+export type SourceId = typeof SourceId.Type
 const Source = Schema.Struct({
 	id: SourceId,
 	label: Schema.NonEmptyString.check(Schema.isMaxLength(128)),

@@ -1,4 +1,5 @@
-import { Effect, Option, Schema, Semaphore, Stream } from 'effect'
+import { Effect, Schema, Stream } from 'effect'
+import { Color } from '../colors.ts'
 import { Increment, RemoteSession } from '../remote-session.ts'
 import { domain, action, feedback, variables } from '../module-api/index.ts'
 
@@ -11,33 +12,21 @@ const State = Schema.Struct({
 export const activity = Effect.gen(function* () {
 	const session = yield* RemoteSession
 	const state = yield* variables(State)
-	const writes = yield* Semaphore.make(1)
-
-	const updates = state.get.pipe(Effect.map(Option.match({ onNone: () => 0, onSome: (current) => current.updates })))
-	const record = Effect.fn('Activity.record')(
-		function* (amount: number) {
-			const previous = yield* updates
-			const next = amount === 0 ? 0 : previous + 1
-			yield* state.publish({ updates: next, lastAmount: amount })
-			if ((previous === 0) !== (next === 0)) {
-				yield* state.refresh('hasActivity')
-			}
-		},
-		Effect.uninterruptible,
-		Semaphore.withPermit(writes),
-	)
+	const clear = state.publish({ updates: 0, lastAmount: 0 })
+	const record = ({ amount }: typeof Increment.Type) =>
+		state.update(({ updates = 0 }) => ({ updates: updates + 1, lastAmount: amount }))
 
 	return domain({
 		name: 'Remote activity',
 		variables: state,
 		actions: {
-			clearActivity: action({ name: 'Clear remote activity', run: () => record(0) }),
+			clearActivity: action({ name: 'Clear remote activity', run: () => clear }),
 		},
 		feedbacks: {
 			hasActivity: feedback({
 				name: 'Received a remote update',
-				style: { bgcolor: 0x2657ad },
-				when: () => updates.pipe(Effect.map((count) => count > 0)),
+				style: { bgcolor: Color.blue },
+				when: state.changes('updates').pipe(Stream.map(({ updates }) => updates > 0)),
 			}),
 		},
 		presets: {
@@ -48,6 +37,6 @@ export const activity = Effect.gen(function* () {
 				when: { id: 'hasActivity' },
 			},
 		},
-		reactions: [record(0), session.receive(Increment).pipe(Stream.runForEach(({ amount }) => record(amount)))],
+		reactions: [clear, session.receive(Increment).pipe(Stream.runForEach(record))],
 	})
 })

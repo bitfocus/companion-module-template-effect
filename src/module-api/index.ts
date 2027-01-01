@@ -13,7 +13,9 @@ export {
 	type Feedback,
 	type Value,
 } from './domain.ts'
-export { variables, type Variables } from './domain-variables.ts'
+export { variables, variableText, type Variables } from './domain-variables.ts'
+export { Live } from './live.ts'
+export { LiveMap } from './live-map.ts'
 export { Send, type SendStrategy } from './send.ts'
 export type { Definitions, Reaction } from './domain-registry.ts'
 export { Upgrade, UpgradeInput } from './upgrades.ts'
@@ -21,7 +23,7 @@ export { Transport, type WebSocketTarget } from './connection.ts'
 export { Session } from './session.ts'
 export { ConnectionError } from './connection-error.ts'
 export type { TcpTarget } from './tcp.ts'
-export { Rpc, type LoginSession, type RpcSession } from './rpc.ts'
+export { Rpc, type LoginSession, type RemoteValue, type RpcSession } from './rpc.ts'
 export type { HostHooks } from './module-base.ts'
 export { ActionContext, type ActionDefinition, type FeedbackDefinition } from './callbacks.ts'
 export type { ModuleCommands, RecordedAction, ActionDefinitions, FeedbackDefinitions } from './module-api.ts'
@@ -46,8 +48,6 @@ export type {
 	CompanionActionEvent as ActionEvent,
 	CompanionActionInfo as ActionInfo,
 	CompanionFeedbackInfo as FeedbackInfo,
-	CompanionFeedbackAdvancedEvent as AdvancedFeedbackEvent,
-	CompanionAdvancedFeedbackResult as AdvancedFeedbackResult,
 	CompanionButtonStyleProps as ButtonStyle,
 	CompanionPresetDefinitions as PresetDefinitions,
 	CompanionPresetSection as PresetSection,

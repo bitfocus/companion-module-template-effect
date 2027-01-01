@@ -4,7 +4,7 @@ import type {
 	SomeCompanionActionInputField,
 	SomeCompanionFeedbackInputField,
 } from '@companion-module/base'
-import { Effect, Schema, SchemaIssue, Struct } from 'effect'
+import { Effect, Schema, SchemaIssue, SchemaTransformation, Struct } from 'effect'
 
 type Kind = CompanionInputFieldBase['type']
 type Input = (SomeCompanionConfigField | SomeCompanionActionInputField | SomeCompanionFeedbackInputField) & {
@@ -90,22 +90,37 @@ const editors = {
 			Schema.withDecodingDefaultKey(Effect.succeed(options.default)),
 			editor((id) => ({ ...options, id, type: 'colorpicker', width })),
 		),
-	dropdown: <const Id extends Choice, const Custom extends boolean = false>({
+	dropdown: <const Id extends Choice, const Custom extends boolean = false, const Invalid extends boolean = false>({
 		width = 6,
 		choices,
 		...options
-	}: Omit<Options<'dropdown'>, 'choices' | 'default' | 'allowCustom'> & {
+	}: Omit<Options<'dropdown'>, 'choices' | 'default' | 'allowCustom' | 'allowInvalidValues'> & {
 		choices: Choices<Id>
 		default: NoInfer<Id> | (Custom extends true ? string : never)
 		allowCustom?: Custom
+		/** Passes on whatever an expression returns, so the value can be any text or number. */
+		allowInvalidValues?: Invalid
 	}) => {
+		type Value = Id | (Custom extends true ? string : never) | (Invalid extends true ? Choice : never)
 		const custom = Schema.is(textSchema(options))
 		// Large inventories can validate the same dropdown for thousands of presets.
 		const ids = new Set<Choice>(choices.map(({ id }) => id))
-		return Schema.Union([Schema.String, Schema.Finite]).pipe(
+		// An expression often returns the text "3" for the choice 3.
+		const byText = new Map<string, Choice>(choices.map(({ id }) => [String(id), id]))
+		const Either = Schema.Union([Schema.String, Schema.Finite])
+		return Either.pipe(
+			Schema.decodeTo(
+				Either,
+				SchemaTransformation.transform({
+					decode: (value: Choice) => (ids.has(value) ? value : (byText.get(String(value)) ?? value)),
+					encode: (value: Choice) => value,
+				}),
+			),
 			Schema.refine(
-				(value): value is Id | (Custom extends true ? string : never) =>
-					ids.has(value) || (options.allowCustom === true && custom(value)),
+				(value): value is Value =>
+					ids.has(value) ||
+					options.allowInvalidValues === true ||
+					(options.allowCustom === true && custom(value)),
 				{ message: 'The selected choice is unavailable' },
 			),
 			Schema.withDecodingDefaultKey(Effect.succeed(options.default)),

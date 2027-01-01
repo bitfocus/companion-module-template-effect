@@ -206,13 +206,6 @@ await test('full definitions compose with domain actions and preserve host conte
 					learn: () => Effect.succeed({ name: 'original' }),
 					unsubscribe: ({ id }) => ModuleApi.use((api) => api.checkFeedbacksById(id)),
 				},
-				image: {
-					type: 'advanced',
-					name: 'Image',
-					options: [],
-					affectedProperties: ['text'],
-					callback: ({ image }) => Effect.succeed({ text: String(image?.width) }),
-				},
 			},
 			compositeElements: { meter: { type: 'composite', name: 'Meter', options: [], elements: [] } },
 			presets: () =>
@@ -292,18 +285,12 @@ await test('full definitions compose with domain actions and preserve host conte
 		previousOptions: { name: 'old' },
 	} as const
 	const value = feedbacks.value
-	const image = feedbacks.image
 	const feedbackContext = { type: 'feedback', signal: context.signal } as const
 	assert.ok(value && value.type === 'value' && value.learn && value.unsubscribe)
 	assert.equal(await value.callback(info, feedbackContext), 'old')
 	assert.deepEqual(await value.learn(info, feedbackContext), { name: 'original' })
 	await value.unsubscribe(info, feedbackContext)
 	assert.deepEqual(host.checkFeedbacksById.mock.calls[0].arguments, [['item']])
-	assert.ok(image && image.type === 'advanced')
-	assert.deepEqual(
-		await image.callback({ ...info, type: 'advanced', image: { width: 72, height: 72 } }, feedbackContext),
-		{ text: '72' },
-	)
 })
 
 await test('host commands retain argument order, batching, nullable values and optional parameters', async (t) => {

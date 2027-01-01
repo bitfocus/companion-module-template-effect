@@ -377,3 +377,35 @@ await test('a refused TCP connection says why and keeps retrying', async (t) => 
 	assert.match(String(statuses[1][1]), /ECONNREFUSED/)
 	assert.equal(statuses[2][0], Status.Connecting)
 })
+
+await test('a heartbeat that is answered like a request never takes its reply', async (t) => {
+	const order: string[] = []
+	const { port } = await webSocketServer(t, (socket) =>
+		listenTo(socket, ({ op }) => {
+			order.push(op)
+			// Every reply looks the same, except for what it says about the last command.
+			void wait(op === 'ping' ? 30 : 5).then(() => socket.send(JSON.stringify({ login: op === 'change' })))
+		}),
+	)
+	class Plain extends Rpc.Session<Plain>()('test/Plain', {
+		...protocol,
+		heartbeat: { every: Duration.millis(50), command: { op: 'ping' }, reply: LoginResult },
+	}) {}
+	const answers: boolean[] = []
+	const change = Plain.request({ op: 'change' }, { reply: LoginResult }).pipe(
+		Effect.tap(({ login }) => Effect.sync(() => answers.push(login))),
+		Effect.andThen(Effect.sleep(Duration.millis(7))),
+		Effect.repeat({ times: 30 }),
+		Effect.orDie,
+	)
+	const changer = Effect.gen(function* () {
+		yield* Plain
+		return domain({ name: 'Changer', reactions: [Effect.asVoid(change)] })
+	})
+	const { instance, statuses } = start(t, Session.supervise({ rpc: Plain, domains: [changer] }))
+	await instance.init({ port }, true)
+	await until(() => answers.length === 31, 500)
+	assert.ok(answers.every(Boolean))
+	assert.ok(order.filter((op) => op === 'ping').length > 3)
+	assert.equal(statuses.at(-1)?.[0], Status.Ok)
+})

@@ -8,9 +8,12 @@ import {
 	Fiber,
 	Option,
 	Queue,
+	RcMap,
 	Schema,
+	type Scope,
 	Semaphore,
 	Stream,
+	SubscriptionRef,
 } from 'effect'
 import { Json } from './json.ts'
 import type { Transport } from './connection.ts'
@@ -20,9 +23,11 @@ import type { Attempt } from './session.ts'
 import type { InvalidSettings } from './settings.ts'
 import { makeSubscribers } from './subscribers.ts'
 
-interface Heartbeat<Output> {
+interface Heartbeat<Input, Output> {
 	readonly every: Duration.Duration
 	readonly command: Output
+	// Name the reply when it looks like the one to a request, so the two are never mixed up.
+	readonly reply?: Schema.Codec<Input, unknown>
 }
 
 interface Message {
@@ -42,7 +47,7 @@ type Protocol<Input, Output, Login, C, L> = {
 	/** What else the session depends on, such as a password. A change reconnects. */
 	readonly dependsOn?: Effect.Effect<unknown, InvalidSettings, C>
 	/** The connection counts as lost when nothing at all arrives between two of these. */
-	readonly heartbeat?: Heartbeat<Output>
+	readonly heartbeat?: Heartbeat<NoInfer<Input>, NoInfer<Output>>
 } & (
 	| {
 			readonly format?: 'json'
@@ -90,10 +95,26 @@ export interface RpcSession<Input, Output, Login = void> extends Commands<Input,
 	readonly login: Login
 }
 
+/** How to follow one value on the remote. */
+export interface RemoteValue<A, E> {
+	/** Asks the remote to start reporting. */
+	readonly subscribe?: Effect.Effect<unknown, E>
+	/** Fetches the current value, after `subscribe`. */
+	readonly initial?: Effect.Effect<NoInfer<A>, E>
+	/** The messages that report a new value. */
+	readonly updates: Schema.Codec<A, unknown>
+	/** Picks the ones that are about this value. */
+	readonly matching?: (update: A) => boolean
+	/** Runs when nobody follows the value any more, unless the connection is already gone. */
+	readonly unsubscribe?: Effect.Effect<unknown, E>
+}
+
 const replyTimeout = Duration.seconds(5)
 const writeTimeout = Duration.seconds(10)
 const connectTimeout = Duration.seconds(10)
 const defaultLoginTimeout = Duration.seconds(10)
+// A button that is rebuilt or edited comes back at once. Ending and starting could then overtake each other.
+const subscriptionLinger = Duration.seconds(1)
 const inboxCapacity = 4096
 const maxReasons = 20
 // Setup should finish long before this. It bounds memory when it does not.
@@ -113,8 +134,18 @@ const asConnectionError = (error: ConnectionError | Message) =>
 // A request takes its reply, so a login does not see the same message again.
 interface Arrival<Input> {
 	readonly input: Input
+	// Counts up in the order the remote sent them.
+	readonly position: number
+	// What is already known about its kind.
+	readonly kinds: Map<object, boolean>
 	used: boolean
 }
+
+// Where the reply to the latest request came in the stream of messages. Requests hear a reply before
+// earlier messages have been delivered, so this tells which of those it replaces.
+const LatestReply = Context.Reference<{ position: number } | undefined>('companion/LatestReply', {
+	defaultValue: () => undefined,
+})
 
 function codec<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, Login, C, L>) {
 	return protocol.format === 'text'
@@ -125,24 +156,92 @@ function codec<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, Log
 		: { parse: Json.parse(protocol.incoming), encode: Json.stringify(protocol.outgoing) }
 }
 
-const receiveFrom =
-	<Input>(subscribers: ReturnType<typeof makeSubscribers<Input>>): Messages<Input>['receive'] =>
-	<A extends Input>(schema: Schema.Codec<A, unknown>) => {
-		const accepts = Schema.is(schema)
-		return Stream.unwrap(
-			Effect.map(
-				subscribers.queue((input): input is A => accepts(input)),
-				Stream.fromQueue,
-			),
-		)
+// Hundreds of buttons can wait for the same kind of message, so each message is checked only once per kind.
+const isKind = <Input, A extends Input>(schema: Schema.Codec<A, unknown>) => {
+	const accepts = Schema.is(schema)
+	return (arrival: Arrival<Input>): arrival is Arrival<Input> & { readonly input: A } => {
+		const accepted = arrival.kinds.get(schema) ?? accepts(arrival.input)
+		arrival.kinds.set(schema, accepted)
+		return accepted
 	}
+}
 
+const receiveFrom =
+	<Input>({ queue }: Arrivals<Input>): Messages<Input>['receive'] =>
+	<A extends Input>(schema: Schema.Codec<A, unknown>) =>
+		Stream.unwrap(Effect.map(queue(isKind<Input, A>(schema)), Stream.fromQueue)).pipe(
+			Stream.map(({ input }) => input),
+		)
+
+type Arrivals<Input> = ReturnType<typeof makeSubscribers<Arrival<Input>>>
+interface Live<Input, Output, Login> {
+	readonly session: RpcSession<Input, Output, Login>
+	readonly arrivals: Arrivals<Input>
+	readonly ended: Effect.Effect<boolean>
+	readonly scope: Scope.Scope
+}
 // What outlives a single session.
-const makeHub = <Input, Output, Login>() => ({
-	current: Option.none<RpcSession<Input, Output, Login>>(),
-	subscribers: makeSubscribers<Input>(),
-})
-type Hub<Input, Output, Login> = ReturnType<typeof makeHub<Input, Output, Login>>
+interface Hub<Input, Output, Login> {
+	readonly current: SubscriptionRef.SubscriptionRef<Option.Option<Live<Input, Output, Login>>>
+	readonly subscribers: Arrivals<Input>
+}
+
+// Follows a value for as long as one session lasts.
+const followDuring = <Input, Output, Login, A extends Input, E extends Message>(
+	{ arrivals, ended, scope }: Live<Input, Output, Login>,
+	{ subscribe = Effect.void, initial, updates, matching = () => true, unsubscribe }: RemoteValue<A, E>,
+) =>
+	Stream.unwrap(
+		Effect.gen(function* () {
+			const isUpdate = isKind<Input, A>(updates)
+			// Listen before asking, so nothing is missed in between.
+			const queue = yield* arrivals.queue(
+				(arrival): arrival is Arrival<Input> & { readonly input: A } =>
+					isUpdate(arrival) && matching(arrival.input),
+			)
+			const unlessEnded = <B, E2>(effect: Effect.Effect<B, E2>) =>
+				Effect.flatMap(ended, (gone) => (gone ? Effect.void : Effect.asVoid(effect)))
+			if (unsubscribe) {
+				// Whoever followed this is already gone, so the message belongs to the session.
+				yield* Effect.addFinalizer(() =>
+					unlessEnded(unsubscribe).pipe(
+						Effect.ignore,
+						Effect.interruptible,
+						Effect.forkIn(scope, { startImmediately: true }),
+					),
+				)
+			}
+			const reply = { position: 0 }
+			const start = Effect.andThen(
+				subscribe,
+				initial
+					? Effect.map(initial, (input) => Option.some({ input, position: reply.position }))
+					: Effect.succeedNone,
+			).pipe(
+				Effect.provideService(LatestReply, reply),
+				// The updates can still arrive, so the value is not lost for good.
+				Effect.catch(({ message }) =>
+					unlessEnded(
+						Effect.logWarning('Could not fetch a value from the device.').pipe(
+							Effect.annotateLogs({ reason: message }),
+						),
+					).pipe(Effect.as(Option.none())),
+				),
+			)
+			let newest = -1
+			return Stream.merge(
+				Stream.fromEffect(start).pipe(Stream.flatMap((first) => Stream.fromIterable(Option.toArray(first)))),
+				Stream.fromQueue(queue),
+			).pipe(
+				Stream.filter(({ position }) => {
+					const isNewer = position > newest
+					newest = Math.max(newest, position)
+					return isNewer
+				}),
+				Stream.map(({ input }) => input),
+			)
+		}),
+	)
 
 function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, Login, C, L>) {
 	const { parse, encode } = codec(protocol)
@@ -180,6 +279,7 @@ function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, 
 		const { listen, write } = yield* transport.open.pipe(failAfter(connectTimeout, 'Connection timed out'))
 		const ended = yield* Deferred.make<never, ConnectionError>()
 		let received = 0
+		let accepted = 0
 
 		// Pending requests hear a reply as soon as it arrives. Everybody else waits for listen, which runs
 		// once the login has finished and the session's domains have started. Until then nothing is
@@ -220,7 +320,7 @@ function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, 
 					Option.match({
 						onNone: () => Effect.void,
 						onSome: (input) => {
-							const arrival = { input, used: false }
+							const arrival = { input, position: ++accepted, kinds: new Map(), used: false }
 							return Effect.andThen(replies.publish(arrival), keep(arrival))
 						},
 					}),
@@ -251,9 +351,10 @@ function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, 
 				command: Output,
 				{ reply, matching, timeout = replyTimeout }: ReplyOptions<A>,
 			) => {
-				const isReply = Schema.is(reply)
-				const candidates = replies.queue((arrival): arrival is Arrival<Input> & { readonly input: A } =>
-					isReply(arrival.input),
+				const isReply = isKind<Input, A>(reply)
+				const candidates = replies.queue(
+					(arrival): arrival is Arrival<Input> & { readonly input: A } =>
+						isReply(arrival) && (!matching || matching(arrival.input)),
 				)
 				const exchange = Effect.gen(function* () {
 					const queue = yield* candidates
@@ -277,13 +378,13 @@ function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, 
 					})
 					yield* send(command)
 					const take = Effect.gen(function* () {
-						while (true) {
-							const arrival = yield* Queue.take(queue)
-							if (!matching || matching(arrival.input)) {
-								arrival.used = true
-								return arrival.input
-							}
+						const arrival = yield* Queue.take(queue)
+						arrival.used = true
+						const latest = yield* LatestReply
+						if (latest) {
+							latest.position = arrival.position
 						}
+						return arrival.input
 					})
 					return yield* matching ? take : take.pipe(Effect.onError(() => discardLateReply))
 				}).pipe(
@@ -333,24 +434,20 @@ function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, 
 		if (!isResult(loginResult)) {
 			return yield* Effect.die(new Error('The login has no result.'))
 		}
-		const own = makeSubscribers<Input>()
+		const arrivals = makeSubscribers<Arrival<Input>>()
 		const session: RpcSession<Input, Output, Login> = {
 			...commands,
-			receive: receiveFrom(own),
+			receive: receiveFrom(arrivals),
 			address: transport.key,
 			login: loginResult,
 		}
 		yield* Effect.acquireRelease(
-			Effect.sync(() => {
-				hub.current = Option.some(session)
-			}),
-			() =>
-				Effect.sync(() => {
-					hub.current = Option.none()
-				}),
+			SubscriptionRef.set(hub.current, Option.some({ session, arrivals, ended: Deferred.isDone(ended), scope })),
+			() => SubscriptionRef.set(hub.current, Option.none()),
 		)
 
-		const publish = (input: Input) => Effect.andThen(hub.subscribers.publish(input), own.publish(input))
+		const publish = (arrival: Arrival<Input>) =>
+			Effect.andThen(hub.subscribers.publish(arrival), arrivals.publish(arrival))
 		const deliver = Effect.gen(function* () {
 			// Later messages go to the bounded queue, so a slow module slows the device instead of using up memory.
 			delivering = true
@@ -358,11 +455,11 @@ function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, 
 			for (let next = Queue.takeUnsafe(early); next && Exit.isSuccess(next); next = Queue.takeUnsafe(early)) {
 				waiting.push(next.value)
 			}
-			for (const { input } of waiting) {
-				yield* publish(input)
+			for (const arrival of waiting) {
+				yield* publish(arrival)
 			}
 			while (true) {
-				yield* publish((yield* Queue.take(inbox)).input)
+				yield* publish(yield* Queue.take(inbox))
 			}
 		})
 		const lostConnection = Deferred.await(ended)
@@ -370,13 +467,18 @@ function makeOpen<Input, Output, Login, C, L>(protocol: Protocol<Input, Output, 
 			return { session, listen: deliver, lost: lostConnection }
 		}
 		// The clock runs even while the command itself is stuck behind a blocked write.
+		const { every, command, reply } = heartbeat
+		const ask: Effect.Effect<unknown, SendError> = reply
+			? // Without a reply, the clock below decides.
+				Effect.ignore(commands.request(command, { reply, timeout: every }))
+			: send(command)
 		const beat = Effect.gen(function* () {
 			while (true) {
 				const before = received
-				yield* send(heartbeat.command).pipe(
+				yield* ask.pipe(
 					Effect.mapError(asConnectionError),
 					Effect.andThen(Effect.never),
-					Effect.timeoutOption(heartbeat.every),
+					Effect.timeoutOption(every),
 				)
 				if (received === before) {
 					return yield* lost('The device stopped responding.')
@@ -397,13 +499,21 @@ const SessionClass =
 	) => {
 		const open = makeOpen(protocol)
 		const hubs = new WeakMap<object, Hub<Input, Output, Login>>()
-		const hub = Effect.map(ModuleContext, (module) => {
-			const existing = hubs.get(module) ?? makeHub<Input, Output, Login>()
-			hubs.set(module, existing)
-			return existing
+		const hub = Effect.gen(function* () {
+			const module = yield* ModuleContext
+			const existing = hubs.get(module)
+			if (existing) {
+				return existing
+			}
+			const current = yield* SubscriptionRef.make(Option.none<Live<Input, Output, Login>>())
+			// Somebody else may have made one in the meantime.
+			const shared = hubs.get(module) ?? { current, subscribers: makeSubscribers<Arrival<Input>>() }
+			hubs.set(module, shared)
+			return shared
 		})
-		const current = Effect.flatMap(hub, ({ current }) =>
-			Option.isSome(current) ? Effect.succeed(current.value) : offline,
+		const current = hub.pipe(
+			Effect.flatMap(({ current }) => SubscriptionRef.get(current)),
+			Effect.flatMap((live) => (Option.isSome(live) ? Effect.succeed(live.value.session) : offline)),
 		)
 		return class extends Context.Service<Self, RpcSession<Input, Output, Login>>()(id) {
 			static readonly tag: Context.Key<Self, RpcSession<Input, Output, Login>> = this
@@ -414,6 +524,35 @@ const SessionClass =
 			/** Follows one kind of message across reconnects. */
 			static readonly receive = <A extends Input>(schema: Schema.Codec<A, unknown>) =>
 				Stream.unwrap(Effect.map(hub, ({ subscribers }) => receiveFrom(subscribers)(schema)))
+			/**
+			 * Follows values on the remote that have to be subscribed to, one for each key. It subscribes again after
+			 * a reconnect, and everybody who follows the same key shares it. None while the value is not known.
+			 */
+			static readonly subscription = <Key, A extends Input, E extends Message>(
+				describe: (session: RpcSession<Input, Output, Login>, key: Key) => RemoteValue<A, E>,
+			): Effect.Effect<(key: Key) => Stream.Stream<Option.Option<A>>, never, ModuleContext | Scope.Scope> => {
+				const lookup = Effect.fn('Rpc.subscription')(function* (key: Key) {
+					const { current } = yield* hub
+					const value = yield* SubscriptionRef.make(Option.none<A>())
+					yield* SubscriptionRef.changes(current).pipe(
+						Stream.switchMap(
+							Option.match({
+								onNone: () => Stream.make(Option.none<A>()),
+								onSome: (live) =>
+									followDuring(live, describe(live.session, key)).pipe(Stream.map(Option.some)),
+							}),
+						),
+						Stream.runForEach((next) => SubscriptionRef.set(value, next)),
+						Effect.forkScoped({ startImmediately: true }),
+					)
+					return value
+				})
+				return Effect.map(
+					RcMap.make({ lookup, idleTimeToLive: subscriptionLinger }),
+					(values) => (key) =>
+						Stream.unwrap(Effect.map(RcMap.get(values, key), SubscriptionRef.changes)).pipe(Stream.changes),
+				)
+			}
 			static readonly attempt = Effect.gen(function* () {
 				const target = yield* protocol.connect
 				const transport = Option.isOption(target) ? target : Option.some(target)

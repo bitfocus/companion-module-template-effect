@@ -24,7 +24,6 @@ const pass = (milliseconds: number) =>
 
 interface Mounted {
 	readonly state: Variables<typeof State>
-	readonly refresh: (...ids: [string, ...string[]]) => Effect.Effect<void>
 	readonly sent: unknown[]
 	readonly press: Effect.Effect<unknown>
 }
@@ -45,13 +44,13 @@ function run(use: (lamp: Mounted) => Effect.Effect<void>, send?: SendStrategy<Ch
 		setPresetDefinitions: () => Effect.void,
 		setVariableDefinitions: () => Effect.void,
 		setVariableValues: (values) => Effect.sync(() => sent.push(values)),
-		checkFeedbacks: (...ids) => Effect.sync(() => sent.push(ids)),
+		checkFeedbacksById: (...ids) => Effect.sync(() => sent.push(ids)),
 	})
 	const program = Effect.gen(function* () {
 		let mounted: Omit<Mounted, 'sent' | 'press'> | undefined
 		yield* Domain.mount([
 			Effect.map(variables(State, { send }), (state) => {
-				mounted = { state, refresh: (...ids) => state.refresh(...ids) }
+				mounted = { state }
 				return domain({
 					name: 'Lamp',
 					variables: state,
@@ -61,7 +60,7 @@ function run(use: (lamp: Mounted) => Effect.Effect<void>, send?: SendStrategy<Ch
 							run: () => state.update(({ level = 0 }) => ({ level: level - 1 })),
 						}),
 					},
-					feedbacks: { lit: feedback({ name: 'Lit', style: {}, when: () => Effect.succeed(true) }) },
+					feedbacks: { lit: feedback({ name: 'Lit', style: {}, when: Stream.make(true) }) },
 					reactions: [state.publish({ level: 0, muted: false })],
 				})
 			}),
@@ -105,21 +104,21 @@ await test('by default the first change goes out at once, and later ones at most
 	))
 
 await test('a batch holds only the values that changed, and feedbacks follow their variables', () =>
-	run(({ state, refresh, sent }) =>
+	run(({ state, sent }) =>
 		Effect.gen(function* () {
 			yield* state.update({ level: 1 })
 			yield* pass(5)
 			sent.length = 0
 			yield* state.update({ level: 2 })
-			yield* refresh('lit')
+			yield* state.check('lit')
 			yield* state.update({ muted: true })
-			yield* refresh('lit')
+			yield* state.check('lit')
 			yield* state.update({ level: 3 })
 			assert.deepEqual(sent, [])
 			yield* pass(60)
 			assert.deepEqual(sent, [{ level: 3, muted: true }, ['lit']])
 			yield* state.update({ level: 3 })
-			yield* refresh('lit')
+			yield* state.check('lit')
 			assert.deepEqual(sent.slice(2), [['lit']])
 		}),
 	))

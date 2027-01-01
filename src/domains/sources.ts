@@ -1,4 +1,5 @@
-import { Effect, Option, Record, Ref, Schema, Stream } from 'effect'
+import { Effect, Option, Record, Schema, Stream, SubscriptionRef } from 'effect'
+import { Color } from '../colors.ts'
 import { ConfigValues, Discovery, sourceChoices, type Source } from '../config.ts'
 import { RemoteSession } from '../remote-session.ts'
 import { Domain, Field, domain, action, feedback, variables } from '../module-api/index.ts'
@@ -43,7 +44,7 @@ export const saveInventory = Effect.gen(function* () {
 })
 
 // The router supplies the IDs and names. Renaming an input must not invalidate saved buttons.
-function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<Source['id']>>) {
+function controls(choices: readonly Source[], selected: SubscriptionRef.SubscriptionRef<Option.Option<Source['id']>>) {
 	const sourceKey = (source: Source): `source_${number}` => `source_${source.id}`
 	const byVariable = Record.fromIterableBy(choices, sourceKey)
 	const labels = Record.map(byVariable, ({ id }) => Schema.String.annotate({ title: `Source ${id}` }))
@@ -56,17 +57,16 @@ function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<So
 	return Effect.gen(function* () {
 		const state = yield* variables(Labels)
 		const show = Effect.gen(function* () {
-			const current = yield* Ref.get(selected)
+			const current = yield* SubscriptionRef.get(selected)
 			const active = choices.find(({ id }) => Option.contains(current, id))
 			yield* state.publish({
 				selectedSource: active?.label ?? '',
 				...Record.map(byVariable, ({ label }) => label),
 			})
-			yield* state.refresh('sourceSelected')
 		})
 		const select = Effect.fn('Sources.select')(function* ({ source }: typeof options.Type) {
-			if (!Option.contains(yield* Ref.get(selected), source)) {
-				yield* Ref.set(selected, Option.some(source))
+			if (!Option.contains(yield* SubscriptionRef.get(selected), source)) {
+				yield* SubscriptionRef.set(selected, Option.some(source))
 				yield* show
 			}
 		}, Effect.uninterruptible)
@@ -79,8 +79,8 @@ function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<So
 				sourceSelected: feedback({
 					name: 'Source selected',
 					options,
-					style: { bgcolor: 0x2657ad },
-					when: ({ source }) => Ref.get(selected).pipe(Effect.map(Option.contains(source))),
+					style: { bgcolor: Color.blue },
+					when: ({ source }) => SubscriptionRef.changes(selected).pipe(Stream.map(Option.contains(source))),
 				}),
 			},
 			presets: Record.fromIterableWith(choices, (source) => [
@@ -99,10 +99,10 @@ function controls(choices: readonly Source[], selected: Ref.Ref<Option.Option<So
 
 export const sources = Effect.gen(function* () {
 	const choices = yield* ConfigValues.select(sourceChoices)
-	const selected = yield* Ref.make(Option.none<Source['id']>())
+	const selected = yield* SubscriptionRef.make(Option.none<Source['id']>())
 	const inventory = choices.changes.pipe(
 		Stream.tap((items) =>
-			Ref.update(
+			SubscriptionRef.update(
 				selected,
 				Option.filter((id) => items.some((source) => source.id === id)),
 			),

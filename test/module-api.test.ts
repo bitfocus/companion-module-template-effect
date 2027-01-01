@@ -102,7 +102,7 @@ await test('value feedbacks validate options, encode the result and retire with 
 				name: 'Read',
 				options: Schema.Struct({ channel: Field.integer({ label: 'Channel', min: 1, max: 8, default: 1 }) }),
 				result: Schema.BigInt,
-				read: ({ channel }) => Effect.succeed(BigInt(channel)),
+				from: ({ channel }) => Stream.make(BigInt(channel)),
 			}),
 		},
 	})

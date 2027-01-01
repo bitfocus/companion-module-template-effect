@@ -106,12 +106,31 @@ export const lamp = Effect.gen(function* () {
 | `feedback`  | Changes the look of a button while `when` is true                                                      |
 | `value`     | Gives a button the latest value of `from`. It must match the `result` schema                           |
 | `options`   | The form fields of a control. Its input is validated and typed from the schema                         |
-| `presets`   | Ready-made buttons. `press` names an action, and `when` a `feedback`                                   |
+| `presets`   | Ready-made buttons. `press` names an action, and `when` a `feedback`. See [Presets](#presets)          |
 | `reactions` | Effects that start with the domain, to set initial values or follow a stream. They stop when it closes |
 
 [The counter](src/domains/counter.ts) uses all of them.
 
 **When the device decides which controls exist,** build them with `Domain.dynamic(stream, build)`, as [the sources](src/domains/sources.ts) do. Keep state that has to survive a rebuild outside `build`. An action that is already running finishes, but it can no longer change variables.
+
+### Presets
+
+A preset can do something for each gesture, and the types check that the actions exist and have the options they need:
+
+```ts
+level: {
+	name: 'Light level',
+	group: 'Rotary encoders', // presets in the same group are listed together
+	text: `Level\n${state.text('level')}`,
+	press: { id: 'off' },
+	rotateLeft: { id: 'step', options: { by: -5 } },
+	rotateRight: { id: 'step', options: { by: 5 } },
+	when: { id: 'lit' },
+}
+```
+
+- Use `release` with `press` for a button that works only while somebody holds it.
+- Each of them takes one or a list. When several feedbacks in `when` are true, the last one decides the look.
 
 ## Feedbacks
 

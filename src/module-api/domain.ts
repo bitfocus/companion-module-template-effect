@@ -5,7 +5,7 @@ import type {
 	CompanionFeedbackButtonStyleResult,
 	JsonObject,
 } from '@companion-module/base'
-import { Cause, Effect, Exit, Fiber, Option, Predicate, Record, Schema, type Scope, Stream } from 'effect'
+import { Array, Cause, Effect, Exit, Fiber, Option, Predicate, Record, Schema, type Scope, Stream } from 'effect'
 import type { ModuleStatus } from './module-status.ts'
 import { type Form, actionFields, feedbackFields } from './fields.ts'
 import type { ActionContext, ActionDefinition, FeedbackDefinition } from './callbacks.ts'
@@ -224,20 +224,28 @@ type Choice<Id, Input> = {} extends Input ? { id: Id; options?: Input } : { id: 
 type Selection<T, Kind> = {
 	[K in keyof T & string]: T[K] extends Kind ? (T[K] extends Control<infer Input> ? Choice<K, Input> : never) : never
 }[keyof T & string]
-interface Preset<A, F> {
+type OneOrMore<T> = T | readonly T[]
+interface PresetOf<Press, When> {
 	readonly name: string
 	readonly text: string
-	readonly press: Selection<A, Action<unknown>>
-	readonly when?: Selection<F, Feedback<unknown>>
+	/** Presets with the same group are listed together, under this name. */
+	readonly group?: string
+	readonly press?: OneOrMore<Press>
+	readonly release?: OneOrMore<Press>
+	/** For a rotary encoder. */
+	readonly rotateLeft?: OneOrMore<Press>
+	readonly rotateRight?: OneOrMore<Press>
+	/** Changes the look of the button. When several are true, the last one wins. */
+	readonly when?: OneOrMore<When>
 }
+type Preset<A, F> = PresetOf<Selection<A, Action<unknown>>, Selection<F, Feedback<unknown>>>
 
 // The same without the names, for code that handles every domain alike.
-interface AnyPreset {
-	readonly name: string
-	readonly text: string
-	readonly press: { readonly id: string; readonly options?: unknown }
-	readonly when?: { readonly id: string; readonly options?: unknown }
+interface AnyChoice {
+	readonly id: string
+	readonly options?: unknown
 }
+type AnyPreset = PresetOf<AnyChoice, AnyChoice>
 
 // What every mounted domain can use without asking for it.
 export type DomainServices = ModuleApi | ModuleStatus | ModuleContext | Scope.Scope
@@ -317,19 +325,27 @@ export function domain({
 				name: Schema.resolveAnnotations(field)?.title ?? id,
 			})),
 			presets: Effect.fn('Domain.presets')(function* (label: string) {
-				const result: CompanionPresetDefinitions = {}
-				for (const [id, { name, text, press, when }] of Object.entries(presets)) {
-					const options = yield* actions[press.id].encodeOptions(press.options ?? {})
-					const lit = when && feedbacks[when.id]
-					const active = lit &&
-						'style' in lit && {
-							feedbackId: when.id,
-							options: yield* lit.encodeOptions(when.options ?? {}),
-							style: lit.style,
-						}
-					result[id] = {
+				const definitions: CompanionPresetDefinitions = {}
+				const groups: Record<string, string[]> = {}
+				const run = (choices: OneOrMore<AnyChoice> = []) =>
+					Effect.forEach(Array.ensure(choices), ({ id, options = {} }) =>
+						Effect.map(actions[id].encodeOptions(options), (encoded) => ({
+							actionId: id,
+							options: encoded,
+						})),
+					)
+				for (const [id, { name: title, text, group = name, when = [], ...does }] of Object.entries(presets)) {
+					const looks = yield* Effect.forEach(Array.ensure(when), ({ id, options = {} }) => {
+						const control = feedbacks[id]
+						return 'style' in control
+							? Effect.map(control.encodeOptions(options), (encoded) => [
+									{ feedbackId: id, options: encoded, style: control.style },
+								])
+							: Effect.succeed([])
+					})
+					definitions[id] = {
 						type: 'simple',
-						name,
+						name: title,
 						style: {
 							text: withLabel(text, label),
 							size: 'auto',
@@ -337,11 +353,20 @@ export function domain({
 							bgcolor: presetColors.background,
 							show_topbar: false,
 						},
-						steps: [{ down: [{ actionId: press.id, options }], up: [] }],
-						feedbacks: active ? [active] : [],
+						steps: [
+							{
+								down: yield* run(does.press),
+								up: yield* run(does.release),
+								// Companion treats a button that has these as an encoder.
+								...(does.rotateLeft && { rotate_left: yield* run(does.rotateLeft) }),
+								...(does.rotateRight && { rotate_right: yield* run(does.rotateRight) }),
+							},
+						],
+						feedbacks: looks.flat(),
 					}
+					groups[group] = [...(groups[group] ?? []), id]
 				}
-				return result
+				return { definitions, groups }
 			}, Effect.orDie),
 		}
 	})

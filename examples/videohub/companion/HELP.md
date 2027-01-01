@@ -27,6 +27,12 @@ Inputs and outputs are numbered from 1. Monitoring outputs come after the other 
 
 A locked destination is left alone unless **Ignore Lock** is on, and the log says so. Every option accepts an expression.
 
+## Presets
+
+- **Selection** has buttons for a router panel, Take and Clear, and two for rotary encoders. Turn one to select a destination. Turn the other to change its source, and press it to take.
+- **Routing** has a button for each source on each destination. **While pressed** goes back to the previous source when you release it. Hubs with more than 40 inputs or outputs get these for the first 40. Copy one and change its options for the others.
+- **Locks** and **Serial ports** have a button for each port.
+
 ## Feedbacks
 
 Buttons can show which source is on a destination, what is selected, what waits for TAKE and what is locked. They turn off while the hub is offline, because somebody can change the routes in the meantime.

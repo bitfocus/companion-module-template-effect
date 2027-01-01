@@ -108,12 +108,29 @@ await test('presets can only use controls and variables that exist, with the opt
 				name: 'Lamp',
 				variables: state,
 				...controls,
+				presets: {
+					a: {
+						...button,
+						press: [dim, { id: 'off' }],
+						release: { id: 'off' },
+						// @ts-expect-error -- The action needs options when an encoder runs it too.
+						rotateLeft: { id: 'dim' },
+						when: [{ id: 'lit' }],
+					},
+				},
+			}),
+		),
+		Effect.map(level, (state) =>
+			domain({
+				name: 'Lamp',
+				variables: state,
+				...controls,
 				// @ts-expect-error -- A value cannot change the look of a button.
 				presets: { a: { ...button, press: dim, when: { id: 'level' } } },
 			}),
 		),
 	]
-	assert.equal(domains.length, 5)
+	assert.equal(domains.length, 6)
 	// @ts-expect-error -- The value does not match its schema.
 	assert.ok(value({ name: 'Level', result: Schema.Int, from: Stream.make('high') }))
 })

@@ -18,6 +18,16 @@ type Feedbacks = Record<
 		options: readonly Option[]
 	}
 >
+type Step = 'down' | 'up' | 'rotate_left' | 'rotate_right'
+interface Preset {
+	readonly steps: readonly Partial<Record<Step, readonly { actionId: string; options: object }[]>>[]
+	readonly feedbacks: readonly { feedbackId: string; options: object }[]
+}
+type Presets = Record<string, Preset>
+interface Section {
+	readonly name: string
+	readonly definitions: readonly { name: string; presets: readonly string[] }[]
+}
 type Option = { id: string; choices?: readonly { label: string }[] }
 type Actions = Record<
 	string,
@@ -33,6 +43,8 @@ export function startModule(t: TestContext, { Instance }: { Instance: new (inter
 	const actions: Actions = {}
 	const feedbacks: Feedbacks = {}
 	const checks: string[] = []
+	const sections: Section[] = []
+	let presets: Presets = {}
 	const instance = new Instance({
 		_isInstanceContext: true,
 		id: 'one',
@@ -44,7 +56,10 @@ export function startModule(t: TestContext, { Instance }: { Instance: new (inter
 		checkFeedbacksById: (ids: string[]) => checks.push(...ids),
 		setVariableDefinitions() {},
 		setVariableValues: (next: object) => Object.assign(values, next),
-		setPresetDefinitions() {},
+		setPresetDefinitions: (next: readonly Section[], definitions: Presets) => {
+			sections.splice(0, Infinity, ...next)
+			presets = definitions
+		},
 		updateStatus: (...report: unknown[]) => statuses.push(report),
 	})
 	t.after(() => instance.destroy())
@@ -55,6 +70,31 @@ export function startModule(t: TestContext, { Instance }: { Instance: new (inter
 	})
 	const press = (id: string, options: object = {}) =>
 		actions[id].callback({ actionId: id, options, id: 'a', controlId: 'b' }, {})
+	// A button made from a preset. Each call does what Companion does for that gesture.
+	const preset = (id: string) => {
+		const { steps, feedbacks } = presets[id]
+		const run = (step: Step) => async () => {
+			for (const { actionId, options } of steps[0][step] ?? []) {
+				await press(actionId, options)
+			}
+		}
+		return {
+			down: run('down'),
+			up: run('up'),
+			rotateLeft: run('rotate_left'),
+			rotateRight: run('rotate_right'),
+			isEncoder: 'rotate_left' in steps[0] || 'rotate_right' in steps[0],
+			lights: feedbacks.map(({ feedbackId, options }) => button(feedbackId, `${id} ${feedbackId}`, options)),
+		}
+	}
+	// The preset IDs in each group of a section.
+	const groups = (section: string) =>
+		Object.fromEntries(
+			(sections.find(({ name }) => name === section)?.definitions ?? []).map(({ name, presets }) => [
+				name,
+				presets,
+			]),
+		)
 	// The option IDs of every action or feedback.
 	const options = (kind: 'actions' | 'feedbacks') =>
 		Object.fromEntries(
@@ -74,7 +114,7 @@ export function startModule(t: TestContext, { Instance }: { Instance: new (inter
 			remove: () => feedbacks[feedbackId].unsubscribe(event, {}),
 		}
 	}
-	return { instance, statuses, logs, saved, values, checks, press, button, choices, options }
+	return { instance, statuses, logs, saved, values, checks, press, button, preset, groups, choices, options }
 }
 
 export async function until(check: () => boolean, attempts = 300) {

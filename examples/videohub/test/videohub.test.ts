@@ -284,6 +284,52 @@ await test('with TAKE, a route waits until somebody takes or clears it', async (
 	await until(() => values.selected_source === 'Camera 1')
 })
 
+await test('encoder presets step through destinations and sources, and take by pressing', async (t) => {
+	const { hub, preset, values } = await connect(t, { take: true })
+	const destination = preset('encoder_select_destination')
+	const source = preset('encoder_route_source')
+	assert.ok(destination.isEncoder && source.isEncoder && !preset('take').isEncoder)
+	await destination.rotateRight()
+	assert.equal(values.selected_destination, 'Preview')
+	await destination.rotateLeft()
+	assert.equal(values.selected_destination, 'Program')
+	await source.rotateRight()
+	await source.rotateRight()
+	assert.equal(values.selected_queued_source, 'Replay')
+	const lights = async (id: string) => {
+		const states = preset(id).lights.map((light) => light.read())
+		return Promise.all(states)
+	}
+	assert.deepEqual(await lights('select_destination_1'), [true, true])
+	assert.deepEqual(await lights('route_source_4'), [false, true])
+	assert.equal(hub.received.length, 0)
+	await source.down()
+	await until(() => values.selected_source === 'Replay')
+	assert.deepEqual(hub.received, ['VIDEO OUTPUT ROUTING:\n0 3'])
+})
+
+await test('a momentary preset shows a source only while it is pressed', async (t) => {
+	const { preset, groups, values } = await connect(t)
+	const replay = preset('route_momentary_1_4')
+	await replay.down()
+	await until(() => values.output_1_input === 'Replay')
+	await replay.up()
+	await until(() => values.output_1_input === 'Camera 1')
+	const routing = groups('Routing')
+	assert.deepEqual(Object.keys(routing), [
+		'To 1: Program',
+		'To 1: Program, while pressed',
+		'To 2: Preview',
+		'To 2: Preview, while pressed',
+		'To 3: Multiview',
+		'To 3: Multiview, while pressed',
+	])
+	assert.deepEqual(routing['To 1: Program'], ['route_1_1', 'route_1_2', 'route_1_4'])
+	assert.deepEqual(groups('Selection')['Rotary encoders'], ['encoder_select_destination', 'encoder_route_source'])
+	await preset('route_serial_2_1').down()
+	await until(() => values.serial_2_route === 'Deck 1')
+})
+
 await test('serial ports are routed, locked and renamed like the others', async (t) => {
 	const { hub, press, button, values, warned } = await connect(t)
 	const routed = button('serial_bg', 'routed', { input: 1, output: 2 })

@@ -1,6 +1,6 @@
 # Videohub example
 
-A complete module for a Blackmagic Videohub, to see how the template holds up with a real device. It has the same actions, feedbacks, options and variables as the [bmd-videohub module](https://github.com/bitfocus/companion-module-bmd-videohub), and a [test](test/videohub.test.ts) checks that they match. Its presets for encoders and momentary routing are not included.
+A complete module for a Blackmagic Videohub, to see how the template holds up with a real device. It has the same actions, feedbacks, options and variables as the [bmd-videohub module](https://github.com/bitfocus/companion-module-bmd-videohub), and a [test](test/videohub.test.ts) checks that they match. It has the same kinds of presets too.
 
 It has been tested against [a fake hub](test/fake-hub.ts), not against real hardware.
 

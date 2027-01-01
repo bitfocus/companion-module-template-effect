@@ -84,6 +84,25 @@ export const serial = Effect.fn('Serial')(function* (ports: Ports) {
 				when: ({ serial: port }) => serial.locks.follow(port).pipe(Stream.map(Option.exists(isLocked))),
 			}),
 		},
+		presets: Object.fromEntries(
+			serials.flatMap((output) =>
+				serials
+					.filter(({ id }) => id !== output.id)
+					.map((input) => [
+						`route_serial_${output.id}_${input.id}`,
+						{
+							name: `${input.label} to ${output.label}`,
+							group: `To ${output.id}: ${output.label}`,
+							text: labels.variables.text(`serial_${input.id}`),
+							press: {
+								id: 'route_serial' as const,
+								options: { source: input.id, destination: output.id, ignore_lock: false },
+							},
+							when: { id: 'serial_bg' as const, options: { input: input.id, output: output.id } },
+						},
+					]),
+			),
+		),
 		reactions: [shown.pipe(Stream.runForEach(labels.show))],
 	})
 })

@@ -35,7 +35,11 @@ export interface Installed {
 	readonly definitions?: Definitions
 	readonly feedbacks: FeedbackDefinitions
 	readonly variables: Record<string, { name: string }>
-	readonly presets: (label: string) => Effect.Effect<CompanionPresetDefinitions>
+	// The groups hold the preset IDs in the order they are shown.
+	readonly presets: (label: string) => Effect.Effect<{
+		readonly definitions: CompanionPresetDefinitions
+		readonly groups: Readonly<Record<string, string[]>>
+	}>
 	readonly reactions?: readonly Reaction[]
 }
 type BuildSnapshot<R> = Effect.Effect<
@@ -239,22 +243,19 @@ const presets = Effect.fn('Domain.sections')(function* (domains: readonly Instal
 			sections.push(...custom.sections)
 			yield* mergeDefinitions(definitions, custom.definitions, 'preset')
 		}
-		const entries = yield* domain.presets(label)
-		const ids = Object.keys(entries)
-		if (!ids.length) {
+		const { definitions: entries, groups } = yield* domain.presets(label)
+		if (!Object.keys(entries).length) {
 			continue
 		}
 		sections.push({
 			id: domain.name,
 			name: domain.name,
-			definitions: [
-				{
-					type: 'simple',
-					id: domain.name,
-					name: domain.name,
-					presets: ids,
-				},
-			],
+			definitions: Object.entries(groups).map(([name, presets]) => ({
+				type: 'simple' as const,
+				id: name === domain.name ? name : `${domain.name}: ${name}`,
+				name,
+				presets,
+			})),
 		})
 		yield* mergeDefinitions(definitions, entries, 'preset')
 	}

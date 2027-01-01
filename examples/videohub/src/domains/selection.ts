@@ -87,6 +87,8 @@ export const selection = Effect.fn('Selection')(function* (ports: Ports) {
 	const DestinationOption = Schema.Struct({ destination: portField('Destination', outputs) })
 	const Input = Schema.Struct({ input: portField('Source', inputs) })
 	const Output = Schema.Struct({ output: portField('Destination', outputs) })
+	const stepSelected = (offset: number) =>
+		({ destination: 'selected', offset, wrap: true, ignore_lock: false }) as const
 	const queuedStyle = { bgcolor: Color.red, color: Color.white }
 
 	return domain({
@@ -189,27 +191,52 @@ export const selection = Effect.fn('Selection')(function* (ports: Ports) {
 		presets: {
 			take: {
 				name: 'Take',
+				group: 'Actions',
 				text: 'Take',
 				press: { id: 'take', options: { ignore_lock: false } },
 				when: { id: 'take' },
 			},
-			clear: { name: 'Clear', text: 'Clear', press: { id: 'clear' }, when: { id: 'take' } },
+			clear: { name: 'Clear', group: 'Actions', text: 'Clear', press: { id: 'clear' }, when: { id: 'take' } },
+			encoder_select_destination: {
+				name: 'Step selected destination',
+				group: 'Rotary encoders',
+				text: `Dest\n${state.text('selected_destination')}`,
+				rotateLeft: { id: 'select_destination_step', options: { offset: -1, wrap: true } },
+				rotateRight: { id: 'select_destination_step', options: { offset: 1, wrap: true } },
+			},
+			encoder_route_source: {
+				name: 'Step source of selected destination, and press to take it',
+				group: 'Rotary encoders',
+				text: `Src\n${state.text('selected_source')}`,
+				press: { id: 'take', options: { ignore_lock: false } },
+				rotateLeft: { id: 'route_source_step', options: stepSelected(-1) },
+				rotateRight: { id: 'route_source_step', options: stepSelected(1) },
+				when: { id: 'take' },
+			},
 			...Record.fromIterableWith(outputs, ({ id, label }) => [
 				`select_destination_${id}`,
 				{
-					name: `Selection destination button for ${label}`,
+					name: `Select ${label}`,
+					group: 'Select destination (X)',
 					text: labelText.output(id),
 					press: { id: 'select_destination' as const, options: { destination: id } },
-					when: { id: 'selected_destination' as const, options: { output: id } },
+					when: [
+						{ id: 'selected_destination' as const, options: { output: id } },
+						{ id: 'take_tally_dest' as const, options: { output: id } },
+					],
 				},
 			]),
 			...Record.fromIterableWith(inputs, ({ id, label }) => [
 				`route_source_${id}`,
 				{
 					name: `Route ${label} to selected destination`,
+					group: 'Route source (Y)',
 					text: labelText.input(id),
 					press: { id: 'route_source' as const, options: { source: id, ignore_lock: false } },
-					when: { id: 'selected_source' as const, options: { input: id } },
+					when: [
+						{ id: 'selected_source' as const, options: { input: id } },
+						{ id: 'take_tally_source' as const, options: { input: id } },
+					],
 				},
 			]),
 		},

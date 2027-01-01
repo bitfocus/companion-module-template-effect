@@ -409,3 +409,36 @@ await test('a heartbeat that is answered like a request never takes its reply', 
 	assert.ok(order.filter((op) => op === 'ping').length > 3)
 	assert.equal(statuses.at(-1)?.[0], Status.Ok)
 })
+
+await test('a session domain hears the first message, however its streams are put together', async (t) => {
+	const { port } = await webSocketServer(t, (socket) => socket.send('{"level":1}'))
+	class Plain extends Rpc.Session<Plain>()('test/First', protocol) {}
+	const seen: string[] = []
+	// Each of these starts listening in a fiber of its own, and some of them in one inside another.
+	const ways: Record<string, <A>(stream: Stream.Stream<A>) => Stream.Stream<A>> = {
+		plain: (stream) => stream,
+		debounce: (stream) => stream.pipe(Stream.debounce(Duration.millis(5))),
+		merge: (stream) => Stream.merge(stream, Stream.never),
+		buffer: (stream) => stream.pipe(Stream.buffer({ capacity: 4 })),
+		nested: (stream) =>
+			Stream.merge(Stream.never, Stream.merge(Stream.never, stream.pipe(Stream.buffer({ capacity: 4 })))).pipe(
+				Stream.debounce(Duration.millis(5)),
+			),
+	}
+	const first = Effect.gen(function* () {
+		const session = yield* Plain
+		// The message is there before the domain is.
+		yield* Effect.sleep(Duration.millis(50))
+		return domain({
+			name: 'First',
+			reactions: Object.entries(ways).map(([name, way]) =>
+				way(session.receive(Level)).pipe(Stream.runForEach(() => Effect.sync(() => seen.push(name)))),
+			),
+		})
+	})
+	const { instance } = start(t, Session.supervise({ rpc: Plain, domains: [first] }))
+	await instance.init({ port }, true)
+	await until(() => seen.length >= 1)
+	await wait(100)
+	assert.deepEqual(seen.toSorted(), Object.keys(ways).toSorted())
+})

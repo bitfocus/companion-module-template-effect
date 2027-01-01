@@ -42,6 +42,10 @@ const retry = Schedule.min([Schedule.exponential(Duration.millis(500)), Schedule
 	Schedule.while(({ input }) => input.kind === 'transient'),
 )
 
+// A stream with a buffer, a merge or a debounce listens in a fiber of its own, which starts one round later.
+// Each of these can be inside another. Counting rounds instead of time also works on a busy machine.
+const everybodyListens = Effect.yieldNow.pipe(Effect.repeat({ times: 10 }), Effect.asVoid)
+
 type OnOpen<Value, R> = (session: Value) => Effect.Effect<void, ConnectionError, R | Scope.Scope>
 
 // Each attempt owns its socket. Release it before sleeping or opening the next one.
@@ -70,7 +74,11 @@ export const superviseAttempt = Effect.fn('Session.attempt')(function* <Value, H
 				Effect.delay(startWarning),
 				Effect.andThen(Effect.never),
 			)
-			yield* onOpen(session).pipe(Effect.raceFirst(lost), Effect.raceFirst(reminder))
+			yield* onOpen(session).pipe(
+				Effect.andThen(everybodyListens),
+				Effect.raceFirst(lost),
+				Effect.raceFirst(reminder),
+			)
 		}
 		yield* status.set(Status.Ok)
 		yield* Effect.logInfo('Connected')

@@ -717,7 +717,8 @@ await test('cached controls are ready before the socket opens and discovery can 
 	)
 	const url = 'ws://router'
 	const device = { model: 'Mini', sources: [{ id: 9, label: 'Preview' }] }
-	const tick = TestClock.adjust(Duration.millis(1))
+	// A few steps, because a new session first lets every stream start listening.
+	const tick = TestClock.adjust(Duration.millis(1)).pipe(Effect.repeat({ times: 5 }))
 	const program = Effect.gen(function* () {
 		const { configure } = yield* ModuleBase
 		yield* configure({ url, detected: { url, device } })

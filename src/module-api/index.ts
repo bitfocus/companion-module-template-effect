@@ -4,7 +4,7 @@ export { ModuleStatus, type StatusItem, type StatusTracker } from './module-stat
 export { Field } from './fields.ts'
 export { Action, Feedback, Preset, Value } from './controls.ts'
 export { Domain } from './domain.ts'
-export { Variables } from './domain-variables.ts'
+export { Variables, type Variable } from './domain-variables.ts'
 export { Live } from './live.ts'
 export { LiveMap } from './live-map.ts'
 export { Send, type SendStrategy } from './send.ts'

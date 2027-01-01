@@ -117,8 +117,8 @@ await test('value feedbacks validate options, encode the result and retire with 
 	const program = Effect.gen(function* () {
 		const read = yield* Effect.scoped(
 			Effect.gen(function* () {
-				const { install } = readout
-				const { read } = (yield* install).feedbacks
+				const { offer } = yield* readout.install(Effect.void)
+				const [[, read]] = (yield* offer).feedbacks
 				assert.ok(read && read.type === 'value')
 				assert.equal(yield* read.callback(event(2)), '2')
 				assert.equal(yield* read.callback(event(9)), null)

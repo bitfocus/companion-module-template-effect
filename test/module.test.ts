@@ -126,7 +126,7 @@ await test('Count up links the action, feedback and live variables on one preset
 
 await test('actions publish variables and refresh feedback when the target is reached or reset', async (t) => {
 	const counter = await connect(t, { target: 3 })
-	assert.deepEqual(counter.values, { count: 0, target: 3 })
+	assert.deepEqual(counter.values, { count: 0, target: 3, selectedSource: '' })
 	assert.equal(await counter.atTarget(), false)
 	await counter.add(3)
 	assert.equal(counter.values.count, 3)
@@ -161,7 +161,7 @@ await test('invalid input leaves the last good state intact and a corrected targ
 	await counter.add(-1)
 	await counter.instance.configUpdated({ target: 0 })
 	await sent()
-	assert.deepEqual(counter.values, { count: 5, target: 10 })
+	assert.deepEqual(counter.values, { count: 5, target: 10, selectedSource: '' })
 	assert.equal(counter.host.updateStatus.mock.calls.at(-1)?.arguments[0], InstanceStatus.BadConfig)
 	await counter.instance.configUpdated({ target: 4 })
 	await sent()
@@ -173,8 +173,8 @@ await test('concurrent actions accumulate independently for each connection', as
 	const first = await connect(t, { target: 3 })
 	const second = await connect(t, { target: 7 })
 	await Promise.all([first.add(1), first.add(2), second.add(4)])
-	assert.deepEqual(first.values, { count: 3, target: 3 })
-	assert.deepEqual(second.values, { count: 4, target: 7 })
+	assert.deepEqual(first.values, { count: 3, target: 3, selectedSource: '' })
+	assert.deepEqual(second.values, { count: 4, target: 7, selectedSource: '' })
 	await first.instance.configUpdated({ target: 5 })
 	assert.equal(await first.remaining(), 2)
 	assert.equal(await second.remaining(), 3)
@@ -213,7 +213,7 @@ await test('an invalid initial target leaves actions inactive until a valid conf
 	await counter.instance.configUpdated({ target: 2 })
 	await sent()
 	await counter.add(2)
-	assert.deepEqual(counter.values, { count: 2, target: 2 })
+	assert.deepEqual(counter.values, { count: 2, target: 2, selectedSource: '' })
 	assert.equal(await counter.atTarget(), true)
 })
 

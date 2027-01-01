@@ -1,15 +1,13 @@
-import { Effect, Schema } from 'effect'
-import { Field, Variables } from '../../../src/module-api/index.ts'
+import { Effect, Schema, Stream } from 'effect'
+import { Field } from '../../../src/module-api/index.ts'
 import type { LockChange } from './hub/commands.ts'
-import type { Port } from './config.ts'
+import type { Port } from './ports.ts'
 import { Problem } from './problem.ts'
 
-export const portField = <Id extends number>(label: string, ports: readonly Port<Id>[]) =>
-	Field.dropdown({
-		label,
-		choices: ports.map(({ id, label }) => ({ id, label: `${id}: ${label}` })),
-		default: ports[0].id,
-	})
+export const portChoices = <Id extends number>(ports: readonly Port<Id>[]) =>
+	ports.map(({ id, label }) => ({ id, label: `${id}: ${label}` }))
+export const portField = <Id extends number>(label: string, ports: Stream.Stream<readonly Port<Id>[]>) =>
+	Field.dropdown({ label, choices: Stream.map(ports, portChoices) })
 export const labelField = (value: string) =>
 	Field.text({ label: 'New label', default: value, useVariables: true, regex: '/^[^\\r\\n]*$/' })
 export const ignoreLock = Field.checkbox({ label: 'Ignore Lock' })
@@ -50,7 +48,12 @@ export function parseLockState(value: string | number): Effect.Effect<LockChange
 }
 
 /** Moves through the ports that exist. Without a current one, it counts from the first. */
-export function step<Id>(ports: readonly Port<Id>[], current: Id | undefined, offset: number, wrap: boolean): Id {
+export function step<Id>(
+	ports: readonly Port<Id>[],
+	current: Id | undefined,
+	offset: number,
+	wrap: boolean,
+): Effect.Effect<Id, Problem> {
 	const from = Math.max(
 		0,
 		ports.findIndex(({ id }) => id === current),
@@ -58,26 +61,11 @@ export function step<Id>(ports: readonly Port<Id>[], current: Id | undefined, of
 	const last = ports.length - 1
 	const to = from + offset
 	const index = wrap ? ((to % ports.length) + ports.length) % ports.length : Math.max(0, Math.min(last, to))
-	return ports[index].id
+	const next = ports.at(index)
+	return next ? Effect.succeed(next.id) : Effect.fail(new Problem({ message: 'There are no ports to step through.' }))
 }
 
 // Companion shows a question mark for what is not known.
 export const Shown = Schema.Union([Schema.String, Schema.Finite])
 export const labelOf = <Id>(ports: readonly Port<Id>[], id: Id | undefined) =>
 	ports.find((port) => port.id === id)?.label ?? '?'
-
-interface Column<Id, State> {
-	readonly key: (id: Id) => string
-	readonly title: (id: Id) => string
-	readonly show: (state: State, id: Id) => string | number
-}
-/** Variables that exist once for each port. Each one says what it is called and what it shows. */
-export const portVariables = Effect.fn('portVariables')(function* <Id, State>(
-	ports: readonly Port<Id>[],
-	columns: readonly Column<Id, State>[],
-) {
-	const each = <A>(build: (column: Column<Id, State>, id: Id) => A) =>
-		Object.fromEntries(columns.flatMap((column) => ports.map(({ id }) => [column.key(id), build(column, id)])))
-	const state = yield* Variables.make(Schema.Struct(each(({ title }, id) => Shown.annotate({ title: title(id) }))))
-	return { variables: state, show: (current: State) => state.publish(each(({ show }, id) => show(current, id))) }
-})

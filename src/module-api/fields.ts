@@ -4,30 +4,76 @@ import type {
 	SomeCompanionActionInputField,
 	SomeCompanionFeedbackInputField,
 } from '@companion-module/base'
-import { Effect, Schema, SchemaIssue, SchemaTransformation, Struct } from 'effect'
+import { Effect, Schema, SchemaIssue, SchemaTransformation, Stream, Struct } from 'effect'
+import type { DomainServices } from './domain.ts'
 
 type Kind = CompanionInputFieldBase['type']
 type Input = (SomeCompanionConfigField | SomeCompanionActionInputField | SomeCompanionFeedbackInputField) & {
 	width: number
 }
 type Options<K extends Kind> = Omit<Extract<Input, { type: K }>, 'id' | 'type' | 'width'> & { width?: number }
-type Editor = (id: string) => Input
+// A dropdown with live choices is drawn again when they change.
+type Editor = (id: string, choices?: Lookup) => Input
 type Choice = string | number
-type Choices<Id extends Choice> = readonly { readonly id: Id; readonly label: string }[]
+export type Choices<Id extends Choice = Choice> = readonly { readonly id: Id; readonly label: string }[]
+type LiveChoices<Id extends Choice = Choice> = Stream.Stream<Choices<Id>, never, DomainServices>
+// A list that changes has no fixed default, so the first choice is used unless there is a better one.
+type Choosable<Id extends Choice, Default> =
+	| { choices: Choices<Id>; default: Default }
+	| { choices: LiveChoices<Id>; default?: Default }
+
+// How a dropdown uses choices that only the running domain knows.
+interface LiveDropdown {
+	readonly changes: LiveChoices
+	// Undefined when it is not one of the choices.
+	readonly read: (value: unknown, choices: Lookup) => unknown
+	readonly fallback: (choices: Lookup) => unknown
+	// Without choices, there is nothing it could be set to.
+	readonly isRequired: boolean
+}
 
 declare module 'effect/Schema' {
 	namespace Annotations {
 		interface Annotations {
 			readonly companionEditor?: Editor
+			readonly companionChoices?: LiveDropdown | undefined
 			readonly companionStored?: boolean
 		}
 	}
 }
 
 const editor =
-	(companionEditor: Editor) =>
+	(companionEditor: Editor, companionChoices?: LiveDropdown) =>
 	<S extends Schema.Top>(schema: S) =>
-		Schema.annotateKey<S>({ companionEditor })(schema)
+		Schema.annotateKey<S>({ companionEditor, companionChoices })(schema)
+
+export interface Lookup {
+	readonly list: Choices
+	readonly find: (value: unknown) => Choice | undefined
+}
+// Large inventories can validate the same dropdown for thousands of presets.
+export function lookup(list: Choices): Lookup {
+	const ids = new Map<unknown, Choice>(list.map(({ id }) => [id, id]))
+	// An expression often returns the text "3" for the choice 3.
+	const byText = new Map<unknown, Choice>(list.map(({ id }) => [String(id), id]))
+	return { list, find: (value) => ids.get(value) ?? byText.get(typeof value === 'number' ? String(value) : value) }
+}
+
+const Either = Schema.Union([Schema.String, Schema.Finite])
+// Live choices are checked by the running domain, which then passes on only what is in the list.
+const choice = <Value extends Choice>(known: Lookup | undefined, accepts: (value: Choice) => boolean) =>
+	Either.pipe(
+		Schema.decodeTo(
+			Either,
+			SchemaTransformation.transform({
+				decode: (value: Choice) => known?.find(value) ?? value,
+				encode: (value: Choice) => value,
+			}),
+		),
+		Schema.refine((value): value is Value => !known || known.find(value) === value || accepts(value), {
+			message: 'The selected choice is unavailable',
+		}),
+	)
 
 function textSchema({ minLength, regex }: { minLength?: number; regex?: string }) {
 	const schema = Schema.String.check(Schema.isMinLength(minLength ?? 0))
@@ -93,65 +139,80 @@ const editors = {
 	dropdown: <const Id extends Choice, const Custom extends boolean = false, const Invalid extends boolean = false>({
 		width = 6,
 		choices,
+		default: preferred,
 		...options
 	}: Omit<Options<'dropdown'>, 'choices' | 'default' | 'allowCustom' | 'allowInvalidValues'> & {
-		choices: Choices<Id>
-		default: NoInfer<Id> | (Custom extends true ? string : never)
 		allowCustom?: Custom
 		/** Passes on whatever an expression returns, so the value can be any text or number. */
 		allowInvalidValues?: Invalid
-	}) => {
+	} & Choosable<Id, NoInfer<Id> | (Custom extends true ? string : never)>) => {
 		type Value = Id | (Custom extends true ? string : never) | (Invalid extends true ? Choice : never)
 		const custom = Schema.is(textSchema(options))
-		// Large inventories can validate the same dropdown for thousands of presets.
-		const ids = new Set<Choice>(choices.map(({ id }) => id))
-		// An expression often returns the text "3" for the choice 3.
-		const byText = new Map<string, Choice>(choices.map(({ id }) => [String(id), id]))
-		const Either = Schema.Union([Schema.String, Schema.Finite])
-		return Either.pipe(
-			Schema.decodeTo(
-				Either,
-				SchemaTransformation.transform({
-					decode: (value: Choice) => (ids.has(value) ? value : (byText.get(String(value)) ?? value)),
-					encode: (value: Choice) => value,
+		const accepts = (value: unknown): value is Choice =>
+			(options.allowInvalidValues === true && Schema.is(Either)(value)) ||
+			(options.allowCustom === true && custom(value))
+		const read = (value: unknown, known: Lookup) => known.find(value) ?? (accepts(value) ? value : undefined)
+		const fallback = (known: Lookup) => read(preferred, known) ?? known.list.at(0)?.id
+		const live = Stream.isStream(choices)
+		const fixed = live ? undefined : lookup(choices)
+		return choice<Value>(fixed, accepts).pipe(
+			Schema.withDecodingDefaultKey(Effect.succeed(preferred ?? '')),
+			editor(
+				(id, known = fixed ?? lookup([])) => ({
+					...options,
+					id,
+					type: 'dropdown',
+					width,
+					choices: [...known.list],
+					default: (live ? fallback(known) : preferred) ?? '',
 				}),
+				live
+					? {
+							changes: choices,
+							read,
+							fallback,
+							isRequired: !options.allowCustom && !options.allowInvalidValues,
+						}
+					: undefined,
 			),
-			Schema.refine(
-				(value): value is Value =>
-					ids.has(value) ||
-					options.allowInvalidValues === true ||
-					(options.allowCustom === true && custom(value)),
-				{ message: 'The selected choice is unavailable' },
-			),
-			Schema.withDecodingDefaultKey(Effect.succeed(options.default)),
-			editor((id) => ({ ...options, id, type: 'dropdown', width, choices: [...choices] })),
 		)
 	},
 	multidropdown: <const Id extends Choice>({
 		width = 12,
 		choices,
-		default: values,
+		default: preferred = [],
 		...options
-	}: Omit<Options<'multidropdown'>, 'choices' | 'default'> & {
-		choices: Choices<Id>
-		default: readonly NoInfer<Id>[]
-	}) =>
-		Schema.Array(Schema.Literals(choices.map(({ id }) => id)))
+	}: Omit<Options<'multidropdown'>, 'choices' | 'default'> & Choosable<Id, readonly NoInfer<Id>[]>) => {
+		const live = Stream.isStream(choices)
+		const fixed = live ? undefined : lookup(choices)
+		const read = (values: unknown, known: Lookup) => {
+			const found = Array.isArray(values) ? values.map((value) => known.find(value)) : [undefined]
+			return found.includes(undefined) ? undefined : found
+		}
+		const inList = (known: Lookup) => preferred.filter((id) => known.find(id) !== undefined)
+		return Schema.Array(choice<Id>(fixed, () => false))
 			.check(
 				Schema.isUnique(),
-				Schema.isBetweenLength(options.minSelection ?? 0, options.maxSelection ?? choices.length),
+				Schema.isBetweenLength(
+					options.minSelection ?? 0,
+					options.maxSelection ?? fixed?.list.length ?? Number.MAX_SAFE_INTEGER,
+				),
 			)
 			.pipe(
-				Schema.withDecodingDefaultKey(Effect.succeed(values)),
-				editor((id) => ({
-					...options,
-					id,
-					type: 'multidropdown',
-					width,
-					choices: [...choices],
-					default: [...values],
-				})),
-			),
+				Schema.withDecodingDefaultKey(Effect.succeed(preferred)),
+				editor(
+					(id, known = fixed ?? lookup([])) => ({
+						...options,
+						id,
+						type: 'multidropdown',
+						width,
+						choices: [...known.list],
+						default: live ? inList(known) : [...preferred],
+					}),
+					live ? { changes: choices, read, fallback: inList, isRequired: true } : undefined,
+				),
+			)
+	},
 } satisfies Record<Kind, unknown>
 
 export const Field = {
@@ -175,15 +236,24 @@ export const Field = {
 export type Form = Schema.Codec<unknown, unknown> & { readonly fields: Schema.Struct.Fields }
 
 // Schema.decodeTo keeps the editor on the input side of the transformation.
-function fieldEditor(schema: Schema.Constraint): Editor | undefined {
-	const build = Schema.resolveAnnotationsKey(schema)?.companionEditor
-	if (build || !('from' in schema) || !Schema.isSchema(schema.from)) {
-		return build
+function annotations(schema: Schema.Constraint) {
+	const own = Schema.resolveAnnotationsKey(schema)
+	if (own?.companionEditor || !('from' in schema) || !Schema.isSchema(schema.from)) {
+		return own
 	}
-	return fieldEditor(schema.from)
+	return annotations(schema.from)
 }
+const fieldEditor = (schema: Schema.Constraint) => annotations(schema)?.companionEditor
 
-function fields(schema: Form, config = false) {
+/** The dropdowns whose choices come from a stream. */
+export const liveChoices = (schema: Form) =>
+	Struct.keys(schema.fields).flatMap((id) => {
+		const live = annotations(schema.fields[id])?.companionChoices
+		return live ? [{ id, ...live }] : []
+	})
+
+type Shown = ReadonlyMap<string, Lookup>
+function fields(schema: Form, config = false, choices?: Shown) {
 	return Struct.keys(schema.fields).flatMap((id) => {
 		const field = schema.fields[id]
 		const build = fieldEditor(field)
@@ -196,11 +266,15 @@ function fields(schema: Form, config = false) {
 		if (!build) {
 			throw new Error(`Missing editor for field "${id}". Use Field or supply a companionEditor annotation.`)
 		}
-		return build(id)
+		return build(id, choices?.get(id))
 	})
 }
 
 export function configFields(schema: Form): SomeCompanionConfigField[] {
+	const [live] = liveChoices(schema)
+	if (live) {
+		throw new Error(`"${live.id}" needs a list of choices. Only controls can follow a stream of them.`)
+	}
 	return fields(schema, true).map((field) => {
 		if (field.type === 'custom-variable') {
 			throw new Error(`"${field.id}" is only supported in action options.`)
@@ -223,8 +297,8 @@ export function describeIssues(schema: Form, { issue }: Schema.SchemaError) {
 	})
 }
 
-export function actionFields(schema: Form): SomeCompanionActionInputField[] {
-	return fields(schema).map(({ width: _width, ...option }) => {
+export function actionFields(schema: Form, choices?: Shown): SomeCompanionActionInputField[] {
+	return fields(schema, false, choices).map(({ width: _width, ...option }) => {
 		if (option.type === 'secret-text' || option.type === 'bonjour-device') {
 			throw new Error(`"${option.id}" belongs in the connection configuration.`)
 		}
@@ -232,8 +306,8 @@ export function actionFields(schema: Form): SomeCompanionActionInputField[] {
 	})
 }
 
-export function feedbackFields(schema: Form): SomeCompanionFeedbackInputField[] {
-	return actionFields(schema).map((field) => {
+export function feedbackFields(schema: Form, choices?: Shown): SomeCompanionFeedbackInputField[] {
+	return actionFields(schema, choices).map((field) => {
 		if (field.type === 'custom-variable') {
 			throw new Error(`"${field.id}" is only supported in action options.`)
 		}

@@ -3,10 +3,11 @@ import type {
 	CompanionPresetDefinitions,
 	CompanionPresetSection,
 } from '@companion-module/base'
-import { Cause, Context, Effect, Equal, Exit, Option, Predicate, Scope, Semaphore, Stream } from 'effect'
+import { Cause, Context, Deferred, Effect, Equal, Option, Predicate, type Scope, Semaphore } from 'effect'
 import type { ModuleContext } from './module-context.ts'
 import type { ModuleStatus } from './module-status.ts'
 import { ModuleApi, type ActionDefinitions, type FeedbackDefinitions } from './module-api.ts'
+import { settle } from './settle.ts'
 
 // Full SDK definitions for result actions, learn hooks, graphics and custom preset layouts.
 export interface Definitions {
@@ -18,67 +19,80 @@ export interface Definitions {
 	) => Effect.Effect<{ sections: CompanionPresetSection[]; definitions: CompanionPresetDefinitions }>
 }
 
-// Running callbacks belong to the mounted domain, so rebuilding its controls does not cancel them.
-export const CallbackScope = Context.Reference<Option.Option<Scope.Scope>>('companion/CallbackScope', {
-	defaultValue: () => Option.none(),
-})
-
 export type Reaction = Effect.Effect<
 	void,
 	{ readonly message: string },
 	ModuleApi | ModuleStatus | ModuleContext | Scope.Scope
 >
 
+type Entries<T> = readonly (readonly [id: string, definition: T])[]
+// What a domain offers at one moment.
+interface Offer {
+	readonly actions: Entries<ActionDefinitions[string]>
+	readonly feedbacks: Entries<FeedbackDefinitions[string]>
+	readonly variables: Entries<{ name: string }>
+	// Runs once Companion has it, to let go of what the offer before it had.
+	readonly accepted: Effect.Effect<void>
+}
 export interface Installed {
 	readonly name: string
-	readonly actions: ActionDefinitions
-	readonly definitions?: Definitions
-	readonly feedbacks: FeedbackDefinitions
-	readonly variables: Record<string, { name: string }>
+	readonly definitions?: Definitions | undefined
+	// Some of it follows a stream.
+	readonly canChange: boolean
+	readonly offer: Effect.Effect<Offer>
 	// The groups hold the preset IDs in the order they are shown.
 	readonly presets: (label: string) => Effect.Effect<{
-		readonly definitions: CompanionPresetDefinitions
+		readonly definitions: Entries<CompanionPresetDefinitions[string]>
 		readonly groups: Readonly<Record<string, string[]>>
 	}>
-	readonly reactions?: readonly Reaction[]
+	readonly reactions: readonly Reaction[]
 }
-type BuildSnapshot<R> = Effect.Effect<
-	readonly Installed[],
-	never,
-	ModuleApi | ModuleStatus | ModuleContext | Scope.Scope | R
->
-export interface Dynamic<R> {
-	readonly changes: Stream.Stream<BuildSnapshot<R>, never, R>
-}
-export type Domain<R = never> = Effect.Effect<
-	Installed | Dynamic<R>,
-	never,
-	ModuleApi | ModuleStatus | ModuleContext | Scope.Scope | R
->
+type Services = ModuleApi | ModuleStatus | ModuleContext | Scope.Scope
+// Nothing, when it only runs something and adds no controls of its own.
+type Source<R> = Effect.Effect<Installed | undefined, never, Services | R>
+
+// A mistake in the code stops the module from starting. One in what a device reports must not take the rest along.
+type OnDuplicate = (message: string) => Effect.Effect<void>
+const refuse: OnDuplicate = (message) => Effect.die(new Error(message))
+const skip: OnDuplicate = (message) => Effect.logError(`${message}. Only the first one is used.`)
 
 // Compile a complete snapshot before replacing any of Companion's definition maps.
-const compile = Effect.fn('Domain.compile')(function* (installed: readonly Installed[], label: string) {
-	const actions: Installed['actions'] = {}
-	const feedbacks: Installed['feedbacks'] = {}
-	const variables: Installed['variables'] = {}
+const compile = Effect.fn('Domain.compile')(function* (
+	installed: readonly Installed[],
+	label: string,
+	onDuplicate: OnDuplicate,
+) {
+	const actions: ActionDefinitions = {}
+	const feedbacks: FeedbackDefinitions = {}
+	const variables: Record<string, { name: string }> = {}
 	const composites: NonNullable<Definitions['compositeElements']> = {}
 	const names = new Set<string>()
+	const accepted: Effect.Effect<void>[] = []
 	for (const domain of installed) {
 		if (names.has(domain.name)) {
 			return yield* Effect.die(new Error(`Duplicate domain name "${domain.name}"`))
 		}
 		names.add(domain.name)
-		yield* mergeDefinitions(actions, domain.actions, 'action')
-		yield* mergeDefinitions(feedbacks, domain.feedbacks, 'feedback')
-		yield* mergeDefinitions(variables, domain.variables, 'variable')
+		const offer = yield* domain.offer
+		accepted.push(offer.accepted)
+		yield* merge(actions, offer.actions, 'action', onDuplicate)
+		yield* merge(feedbacks, offer.feedbacks, 'feedback', onDuplicate)
+		yield* merge(variables, offer.variables, 'variable', onDuplicate)
 		if (domain.definitions) {
-			yield* mergeDefinitions(actions, domain.definitions.actions ?? {}, 'action')
-			yield* mergeDefinitions(feedbacks, domain.definitions.feedbacks ?? {}, 'feedback')
-			yield* mergeDefinitions(composites, domain.definitions.compositeElements ?? {}, 'composite element')
+			yield* merge(actions, Object.entries(domain.definitions.actions ?? {}), 'action', onDuplicate)
+			yield* merge(feedbacks, Object.entries(domain.definitions.feedbacks ?? {}), 'feedback', onDuplicate)
+			const elements = Object.entries(domain.definitions.compositeElements ?? {})
+			yield* merge(composites, elements, 'composite element', onDuplicate)
 		}
 	}
-
-	return { actions, feedbacks, variables, composites, presets: yield* presets(installed, label) }
+	return {
+		actions,
+		feedbacks,
+		variables,
+		composites,
+		presets: yield* presets(installed, label, onDuplicate),
+		accepted: Effect.all(accepted, { discard: true }),
+	}
 })
 
 // Definitions must be registered before a reaction can publish its first value.
@@ -87,7 +101,7 @@ const startReactions = Effect.fn('Domain.startReactions')(function* (
 	scope: Scope.Scope,
 ) {
 	for (const domain of domains) {
-		for (const [index, reaction] of (domain.reactions ?? []).entries()) {
+		for (const [index, reaction] of domain.reactions.entries()) {
 			yield* reaction.pipe(
 				Effect.scoped,
 				Effect.catchCause((cause) =>
@@ -104,9 +118,9 @@ const startReactions = Effect.fn('Domain.startReactions')(function* (
 export class DomainRegistry extends Context.Service<
 	DomainRegistry,
 	{
-		readonly mount: <R = never>(
-			group: readonly Domain<R>[],
-		) => Effect.Effect<void, never, ModuleApi | ModuleStatus | ModuleContext | Scope.Scope | R>
+		readonly mount: <R = never>(group: readonly Source<R>[]) => Effect.Effect<void, never, Services | R>
+		// Shows what the domains offer now, when that has changed. Done once Companion has it.
+		readonly refresh: Effect.Effect<void>
 		readonly refreshLabel: Effect.Effect<void>
 	}
 >()('companion/DomainRegistry') {
@@ -114,20 +128,19 @@ export class DomainRegistry extends Context.Service<
 		const instance = yield* Effect.scope
 		const api = yield* ModuleApi
 		const lock = yield* Semaphore.make(1)
-		type Slots = Map<symbol, readonly Installed[]>
-		const all = (slots: Slots) => Array.from(slots.values()).flat()
+		type Slots = ReadonlyMap<symbol, Installed>
 		let slots: Slots = new Map()
 		let lastLabel = Option.none<string>()
+		let previousVariables: readonly string[] = []
 		let previousComposites: NonNullable<Definitions['compositeElements']> = {}
-		const publish = Effect.fn('Domain.publish')(function* (next: Slots, retire?: Scope.Closeable) {
+		const publish = Effect.fn('Domain.publish')(function* (next: Slots, onDuplicate: OnDuplicate) {
 			const label = yield* api.label
-			const { actions, feedbacks, variables, composites, presets } = yield* compile(all(next), label)
-			if (retire) {
-				yield* Scope.close(retire, Exit.void)
-			}
-			const removed = all(slots)
-				.flatMap((domain) => Object.keys(domain.variables))
-				.filter((id) => !Object.hasOwn(variables, id))
+			const { actions, feedbacks, variables, composites, presets, accepted } = yield* compile(
+				[...next.values()],
+				label,
+				onDuplicate,
+			)
+			const removed = previousVariables.filter((id) => !Object.hasOwn(variables, id))
 			if (removed.length) {
 				yield* api.setVariableValues(Object.fromEntries(removed.map((id) => [id, undefined])))
 			}
@@ -140,13 +153,37 @@ export class DomainRegistry extends Context.Service<
 			yield* api.setFeedbackDefinitions(feedbacks)
 			yield* api.setPresetDefinitions(presets.sections, presets.definitions)
 			slots = next
+			previousVariables = Object.keys(variables)
 			lastLabel = Option.some(label)
+			yield* accepted
 		}, Effect.uninterruptible)
 
-		const mount = Effect.fn('Domain.mount')(function* <Services = never>(group: readonly Domain<Services>[]) {
+		// One change often reaches several domains and dropdowns. They go to Companion together.
+		let pending: Deferred.Deferred<void> | undefined
+		const refresh = Effect.gen(function* () {
+			if (pending) {
+				return yield* Deferred.await(pending)
+			}
+			const done = yield* Deferred.make<void>()
+			pending = done
+			yield* settle.pipe(
+				Effect.andThen(
+					Effect.suspend(() => {
+						pending = undefined
+						return publish(slots, skip)
+					}).pipe(Semaphore.withPermit(lock)),
+				),
+				Effect.catchDefect((cause) => Effect.logError('Failed to apply domain definitions', cause)),
+				Effect.ensuring(Deferred.succeed(done, undefined)),
+				Effect.forkIn(instance, { startImmediately: true }),
+			)
+			yield* Deferred.await(done)
+		})
+
+		const mount = Effect.fn('Domain.mount')(function* <R = never>(group: readonly Source<R>[]) {
 			const lifetime = yield* Effect.scope
 			const keys = group.map(() => Symbol('domain'))
-			// Register first so watchers, reactions and domain resources finish before withdrawal.
+			// Register first so reactions and domain resources finish before withdrawal.
 			yield* Effect.addFinalizer(() =>
 				Effect.gen(function* () {
 					const next = new Map(slots)
@@ -154,70 +191,25 @@ export class DomainRegistry extends Context.Service<
 						next.delete(key)
 					}
 					if (!Predicate.isTagged(instance.state, 'Closed') && next.size !== slots.size) {
-						yield* publish(next)
+						yield* publish(next, skip)
 					}
 				}).pipe(Semaphore.withPermit(lock)),
 			)
-			const entries = yield* Effect.all(group)
+			const domains = yield* Effect.all(group)
+			const installed = domains.filter((domain) => domain !== undefined)
+			if (!installed.length) {
+				return
+			}
+			// Most streams have a value already, so it is there the first time Companion hears about them.
+			if (installed.some(({ canChange }) => canChange)) {
+				yield* settle
+			}
 			yield* Effect.gen(function* () {
 				const next = new Map(slots)
-				const initial: Installed[] = []
-				for (const [index, entry] of entries.entries()) {
-					if (!('changes' in entry)) {
-						next.set(keys[index], [entry])
-						initial.push(entry)
-					}
-				}
-				if (initial.length) {
-					yield* publish(next)
-					yield* startReactions(initial, lifetime)
-				}
+				domains.forEach((domain, index) => domain && next.set(keys[index], domain))
+				yield* publish(next, refuse)
+				yield* startReactions(installed, lifetime)
 			}).pipe(Semaphore.withPermit(lock))
-
-			for (const [index, entry] of entries.entries()) {
-				if (!('changes' in entry)) {
-					continue
-				}
-				const key = keys[index]
-				let active: Scope.Closeable | undefined
-				const commit = Effect.fn('Domain.commit')(function* (
-					next: readonly Installed[],
-					scope: Scope.Closeable,
-				) {
-					if (!next.length && !slots.has(key)) {
-						yield* Scope.close(scope, Exit.void)
-						return
-					}
-					const candidate = new Map(slots)
-					if (next.length) {
-						candidate.set(key, next)
-					} else {
-						candidate.delete(key)
-					}
-					yield* publish(candidate, active)
-					active = scope
-					yield* startReactions(next, scope)
-				}, Semaphore.withPermit(lock))
-				// Each stream builds in order. Only the merge and replacement need the shared lock.
-				const update = Effect.fn('Domain.update')(function* (build: BuildSnapshot<Services>) {
-					const scope = yield* Scope.fork(lifetime)
-					yield* build.pipe(
-						Scope.provide(scope),
-						Effect.provideService(CallbackScope, Option.some(lifetime)),
-						Effect.flatMap((next) => commit(next, scope)),
-						Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
-					)
-				})
-				yield* entry.changes.pipe(
-					Stream.runForEach((next) =>
-						update(next).pipe(
-							Effect.catchDefect((cause) => Effect.logError('Failed to apply domain definitions', cause)),
-						),
-					),
-					Effect.tapDefect((cause) => Effect.logError('Domain refresh stopped', cause)),
-					Effect.forkScoped({ startImmediately: true }),
-				)
-			}
 		})
 		const refreshLabel = Effect.gen(function* () {
 			if (!slots.size) {
@@ -225,26 +217,30 @@ export class DomainRegistry extends Context.Service<
 			}
 			const label = yield* api.label
 			if (!Option.contains(lastLabel, label)) {
-				const { sections, definitions } = yield* presets(all(slots), label)
+				const { sections, definitions } = yield* presets([...slots.values()], label, skip)
 				yield* api.setPresetDefinitions(sections, definitions)
 				lastLabel = Option.some(label)
 			}
 		}).pipe(Semaphore.withPermit(lock))
-		return DomainRegistry.of({ refreshLabel, mount })
+		return DomainRegistry.of({ refresh, refreshLabel, mount })
 	})
 }
 
-const presets = Effect.fn('Domain.sections')(function* (domains: readonly Installed[], label: string) {
+const presets = Effect.fn('Domain.sections')(function* (
+	domains: readonly Installed[],
+	label: string,
+	onDuplicate: OnDuplicate,
+) {
 	const sections: CompanionPresetSection[] = []
 	const definitions: CompanionPresetDefinitions = {}
 	for (const domain of domains) {
 		if (domain.definitions?.presets) {
 			const custom = yield* domain.definitions.presets(label)
 			sections.push(...custom.sections)
-			yield* mergeDefinitions(definitions, custom.definitions, 'preset')
+			yield* merge(definitions, Object.entries(custom.definitions), 'preset', onDuplicate)
 		}
 		const { definitions: entries, groups } = yield* domain.presets(label)
-		if (!Object.keys(entries).length) {
+		if (!entries.length) {
 			continue
 		}
 		sections.push({
@@ -257,19 +253,21 @@ const presets = Effect.fn('Domain.sections')(function* (domains: readonly Instal
 				presets,
 			})),
 		})
-		yield* mergeDefinitions(definitions, entries, 'preset')
+		yield* merge(definitions, entries, 'preset', onDuplicate)
 	}
 	return { sections, definitions }
 })
-const mergeDefinitions = Effect.fn('Domain.merge')(function* <T>(
+const merge = Effect.fn('Domain.merge')(function* <T>(
 	target: Record<string, T>,
-	entries: Record<string, T>,
+	entries: Entries<T>,
 	kind: string,
+	onDuplicate: OnDuplicate,
 ) {
-	for (const [id, value] of Object.entries(entries)) {
+	for (const [id, value] of entries) {
 		if (Object.hasOwn(target, id)) {
-			return yield* Effect.die(new Error(`Duplicate ${kind} id "${id}"`))
+			yield* onDuplicate(`Duplicate ${kind} id "${id}"`)
+		} else {
+			target[id] = value
 		}
-		target[id] = value
 	}
 })

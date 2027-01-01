@@ -317,8 +317,8 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 			sockets[0].receive(message)
 		}
 		yield* settle
-		assert.equal(publications, 4)
-		assert.deepEqual(values, { count: 4, target: 10, updates: 1, lastAmount: 4 })
+		assert.equal(publications, 5)
+		assert.deepEqual(values, { count: 4, target: 10, updates: 1, lastAmount: 4, selectedSource: '' })
 		yield* configure({ ...config, target: 6 })
 		assert.equal(sockets.length, 1)
 		const old = activity()
@@ -352,7 +352,7 @@ await test('WebSocket waits for open, validates packets, reconnects and stops on
 			controlId: 'button',
 			surfaceId: undefined,
 		})
-		assert.deepEqual(values, { count: 7, target: 6, updates: 1, lastAmount: 3 })
+		assert.deepEqual(values, { count: 7, target: 6, updates: 1, lastAmount: 3, selectedSource: '' })
 		yield* configure({ url: 'https://invalid' })
 		assert.ok(sockets[1].closed)
 		assert.equal(activity(), undefined)
@@ -463,7 +463,7 @@ await test('discovery updates only the affected definitions and keeps source IDs
 	let feedbacks: FeedbackDefinitions = {}
 	let variables: string[] = []
 	let presets: PresetDefinitions = {}
-	let rebuilds = 0
+	let updates = 0
 	let shapes = 0
 	const patches: unknown[] = []
 	const values: Record<string, unknown> = {}
@@ -473,7 +473,7 @@ await test('discovery updates only the affected definitions and keeps source IDs
 			setActionDefinitions: (next) =>
 				Effect.sync(() => {
 					actions = next
-					rebuilds++
+					updates++
 				}),
 			setFeedbackDefinitions: (next) =>
 				Effect.sync(() => {
@@ -548,8 +548,8 @@ await test('discovery updates only the affected definitions and keeps source IDs
 		})
 		yield* select.callback(press(7))
 		assert.equal(values.selectedSource, 'Replay')
-		assert.equal(shapes, 3)
-		assert.equal(rebuilds, 3)
+		assert.equal(shapes, 4)
+		assert.equal(updates, 4)
 		socket.receive(snapshot)
 		socket.receive('{"sources":[{"id":7,"label":"A"},{"id":7,"label":"B"}]}')
 		socket.receive('{"amount":3}')
@@ -564,7 +564,7 @@ await test('discovery updates only the affected definitions and keeps source IDs
 				detected: { url: 'ws://one', device: { model: 'Switcher', sources: choices() } },
 			},
 		])
-		assert.equal(rebuilds, 3)
+		assert.equal(updates, 4)
 		socket.receive(snapshot.replace('Replay', 'Graphics'))
 		yield* tick
 		assert.equal(choices()[1].label, 'Graphics')
@@ -572,8 +572,8 @@ await test('discovery updates only the affected definitions and keeps source IDs
 		assert.equal(values.source_7, 'Graphics')
 		assert.partialDeepStrictEqual(presets.select_7, { name: 'Graphics', style: { text: button.style.text } })
 		assert.deepEqual(patches.at(-1), { source_7: 'Graphics', selectedSource: 'Graphics' })
-		assert.equal(shapes, 3)
-		assert.equal(rebuilds, 4)
+		assert.equal(shapes, 4)
+		assert.equal(updates, 5)
 		assert.equal(sockets.length, 1)
 		assert.equal(saves.length, 2)
 		// An editor opened before discovery has no stored data.
@@ -621,33 +621,14 @@ await test('discovery updates only the affected definitions and keeps source IDs
 	)
 })
 
-await test('a discovery-only module can wait for its first inventory and retire all its controls', async () => {
+await test('a list of actions from a stream replaces the one before it, and can be empty', async () => {
 	const inventory = await Effect.runPromise(SubscriptionRef.make<readonly string[]>([]))
-	const levels = await Effect.runPromise(SubscriptionRef.make(7))
-	const closed: string[] = []
-	const applied: string[] = []
 	const published: string[][] = []
-	const device = Domain.dynamic(SubscriptionRef.changes(inventory), (names) =>
-		names.map((name) =>
-			Domain.make(name, {
-				actions: [Action.make(name, { name, run: () => Effect.void })],
-				reactions: [
-					SubscriptionRef.changes(levels).pipe(
-						Stream.runForEach((level) =>
-							Effect.sync(() => {
-								applied.push(`${name}=${level}`)
-							}),
-						),
-						Effect.ensuring(
-							Effect.sync(() => {
-								closed.push(name)
-							}),
-						),
-					),
-				],
-			}),
+	const device = Domain.make('Device', {
+		actions: SubscriptionRef.changes(inventory).pipe(
+			Stream.map((names) => names.map((name) => Action.make(name, { name, run: () => Effect.void }))),
 		),
-	)
+	})
 	const api = testApi({
 		setActionDefinitions: (actions) =>
 			Effect.sync(() => {
@@ -657,32 +638,19 @@ await test('a discovery-only module can wait for its first inventory and retire 
 		setFeedbackDefinitions: () => Effect.void,
 		setPresetDefinitions: () => Effect.void,
 	})
+	const show = (names: readonly string[]) => Effect.andThen(SubscriptionRef.set(inventory, names), settle)
 	const program = Effect.gen(function* () {
 		yield* mount([device])
-		yield* TestClock.adjust(Duration.millis(1))
-		assert.deepEqual(published, [])
-		yield* SubscriptionRef.set(inventory, ['one', 'two'])
-		yield* TestClock.adjust(Duration.millis(1))
-		assert.deepEqual(applied, ['one=7', 'two=7'])
-		yield* SubscriptionRef.set(inventory, ['three'])
-		yield* TestClock.adjust(Duration.millis(1))
-		assert.deepEqual(closed.toSorted(), ['one', 'two'])
-		yield* SubscriptionRef.set(levels, 8)
-		yield* TestClock.adjust(Duration.millis(1))
-		yield* SubscriptionRef.set(inventory, [])
-		yield* TestClock.adjust(Duration.millis(1))
-		yield* SubscriptionRef.set(levels, 9)
-		yield* TestClock.adjust(Duration.millis(1))
-		assert.deepEqual(applied, ['one=7', 'two=7', 'three=7', 'three=8'])
-		yield* SubscriptionRef.set(inventory, ['four'])
-		yield* TestClock.adjust(Duration.millis(1))
+		yield* show(['one', 'two'])
+		yield* show(['three'])
+		yield* show([])
+		yield* show(['four'])
 	})
 	await Effect.runPromise(
 		program.pipe(withDomains, Effect.scoped, Effect.provide(Layer.merge(api, TestClock.layer()))),
 	)
 	await Effect.runPromise(SubscriptionRef.set(inventory, ['afterShutdown']))
-	assert.deepEqual(closed.toSorted(), ['four', 'one', 'three', 'two'])
-	assert.deepEqual(published, [['one', 'two'], ['three'], [], ['four']])
+	assert.deepEqual(published, [[], ['one', 'two'], ['three'], [], ['four']])
 })
 
 await test('cached controls are ready before the socket opens and discovery can retire them', async () => {
@@ -706,7 +674,7 @@ await test('cached controls are ready before the socket opens and discovery can 
 	const url = 'ws://router'
 	const device = { model: 'Mini', sources: [{ id: 9, label: 'Preview' }] }
 	// A few steps, because a new session first lets every stream start listening.
-	const tick = TestClock.adjust(Duration.millis(1)).pipe(Effect.repeat({ times: 5 }))
+	const tick = TestClock.adjust(Duration.millis(1)).pipe(Effect.repeat({ times: 20 }))
 	const program = Effect.gen(function* () {
 		const { configure } = yield* ModuleBase
 		yield* configure({ url, detected: { url, device } })
@@ -772,13 +740,12 @@ await test(
 		const live = ModuleBase.layer(definition.config, definition.main).pipe(
 			Layer.provideMerge(Layer.merge(api, transport)),
 		)
-		const tick = TestClock.adjust(Duration.millis(1))
 		const program = Effect.gen(function* () {
 			const { configure } = yield* ModuleBase
 			yield* configure({ url: 'ws://device' })
-			yield* tick
+			yield* settle
 			socket.dispatchEvent(new Event('open'))
-			yield* tick
+			yield* settle
 			const before = publications
 			const registered = definitions
 			for (let i = 0; i < 1024; i++) {
@@ -788,7 +755,7 @@ await test(
 			while (!(yield* Deferred.isDone(drained))) {
 				yield* settle
 			}
-			assert.deepEqual(values, { count: 1026, updates: 1025, lastAmount: 2, target: 10 })
+			assert.deepEqual(values, { count: 1026, updates: 1025, lastAmount: 2, target: 10, selectedSource: '' })
 			assert.equal(definitions, registered)
 			assert.ok(publications - before < 100, `${publications - before} sends`)
 			assert.equal(saves, 0)
@@ -885,7 +852,7 @@ await test('session setup runs before listening and releases resources before ea
 	await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(runtime(statuses))))
 })
 
-await test('a session can mount only dynamic controls and disconnect cancels actions and discovery', async () => {
+await test('actions from a stream belong to the session, and stop with it', async () => {
 	let actions: ActionDefinitions = {}
 	const published: string[][] = []
 	const api = testApi({
@@ -902,9 +869,9 @@ await test('a session can mount only dynamic controls and disconnect cancels act
 		const started = yield* Deferred.make<void>()
 		const inventory = yield* SubscriptionRef.make('input')
 		let cancelled = 0
-		const device = Domain.dynamic(SubscriptionRef.changes(inventory), (name) =>
-			Domain.make(name, {
-				actions: [
+		const device = Domain.make('Device', {
+			actions: SubscriptionRef.changes(inventory).pipe(
+				Stream.map((name) => [
 					Action.make(name, {
 						name,
 						run: () =>
@@ -917,15 +884,15 @@ await test('a session can mount only dynamic controls and disconnect cancels act
 								),
 							),
 					}),
-				],
-			}),
-		)
+				]),
+			),
+		})
 		const connection = yield* makeSupervisor(() => mount([device]))
 		const session = Option.some({
 			identity: 'device',
 			open: Effect.succeed({ session: undefined, listen: Effect.never }),
 		})
-		const tick = TestClock.adjust(Duration.millis(1))
+		const tick = settle
 		yield* connection.replace(session)
 		yield* tick
 		const input = actions.input
@@ -955,7 +922,7 @@ await test('a session can mount only dynamic controls and disconnect cancels act
 	)
 })
 
-await test('slow discovery leaves other domains free to publish and merges with their latest snapshot', async () => {
+await test('a list that is slow to arrive leaves the other domains free to change', async () => {
 	const published: string[][] = []
 	const api = testApi({
 		setActionDefinitions: (actions) =>
@@ -966,15 +933,16 @@ await test('slow discovery leaves other domains free to publish and merges with 
 		setPresetDefinitions: () => Effect.void,
 		setVariableDefinitions: () => Effect.void,
 	})
-	const control = (name: string) =>
-		Domain.make(name, { actions: [Action.make(name, { name, run: () => Effect.void })] })
+	const action = (name: string) => [Action.make(name, { name, run: () => Effect.void })]
 	const program = Effect.gen(function* () {
 		const ready = yield* Deferred.make<void>()
 		const inventory = yield* SubscriptionRef.make('a')
-		const slow = Domain.dynamic(Stream.make('slow'), (name) => Deferred.await(ready).pipe(Effect.as(control(name))))
-		const fast = Domain.dynamic(SubscriptionRef.changes(inventory), control)
+		const slow = Domain.make('Slow', {
+			actions: Stream.fromEffect(Effect.as(Deferred.await(ready), action('slow'))),
+		})
+		const fast = Domain.make('Fast', { actions: Stream.map(SubscriptionRef.changes(inventory), action) })
 		yield* mount([slow, fast])
-		const tick = TestClock.adjust(Duration.millis(1))
+		const tick = settle
 		yield* tick
 		yield* SubscriptionRef.set(inventory, 'b')
 		yield* tick

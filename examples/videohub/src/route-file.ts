@@ -1,6 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises'
 import { Effect, Predicate } from 'effect'
-import { InputId, OutputId, type Ports } from './config.ts'
+import type { InputId, OutputId } from './config.ts'
+import type { Ports } from './ports.ts'
 import { Problem } from './problem.ts'
 
 // A route file is "0 5,1 2 : comment", with destinations and sources counted from 0. Everything after the

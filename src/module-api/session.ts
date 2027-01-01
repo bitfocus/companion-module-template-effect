@@ -13,11 +13,12 @@ import {
 import { ConnectionError } from './connection-error.ts'
 import type { TransportServices } from './connection.ts'
 import { type DomainServices, type Mountable, type NeedsOf, mount } from './domain.ts'
-import type { DomainRegistry, Dynamic } from './domain-registry.ts'
+import type { DomainRegistry } from './domain-registry.ts'
 import { Status } from './module-api.ts'
 import { ModuleContext } from './module-context.ts'
 import { ModuleStatus, type StatusTracker } from './module-status.ts'
 import type { InvalidSettings } from './settings.ts'
+import { settle } from './settle.ts'
 
 type ModuleServices = DomainServices | DomainRegistry | TransportServices
 
@@ -43,10 +44,6 @@ const retry = Schedule.min([Schedule.exponential(Duration.millis(500)), Schedule
 	Schedule.setInputType<ConnectionError>(),
 	Schedule.while(({ input }) => input.kind === 'transient'),
 )
-
-// A stream with a buffer, a merge or a debounce listens in a fiber of its own, which starts one round later.
-// Each of these can be inside another. Counting rounds instead of time also works on a busy machine.
-const everybodyListens = Effect.yieldNow.pipe(Effect.repeat({ times: 10 }), Effect.asVoid)
 
 type OnOpen<Value, R> = (session: Value) => Effect.Effect<void, ConnectionError, R | Scope.Scope>
 
@@ -76,11 +73,7 @@ export const superviseAttempt = Effect.fn('Session.attempt')(function* <Value, H
 				Effect.delay(startWarning),
 				Effect.andThen(Effect.never),
 			)
-			yield* onOpen(session).pipe(
-				Effect.andThen(everybodyListens),
-				Effect.raceFirst(lost),
-				Effect.raceFirst(reminder),
-			)
+			yield* onOpen(session).pipe(Effect.andThen(settle), Effect.raceFirst(lost), Effect.raceFirst(reminder))
 		}
 		yield* status.set(Status.Ok)
 		yield* Effect.logInfo('Connected')
@@ -219,10 +212,10 @@ const supervise = Effect.fn('Session.supervise')(function* <S, Value, C, L, R>(
 export function whileConnected<S, Value, C, L, D extends readonly Mountable<unknown>[] = readonly []>(
 	session: SessionClass<S, Value, C, L>,
 	domains?: D,
-): Effect.Effect<Dynamic<never>, never, ModuleServices | C | L | Exclude<NeedsOf<D[number]>, S>>
+): Effect.Effect<undefined, never, ModuleServices | C | L | Exclude<NeedsOf<D[number]>, S>>
 export function whileConnected<S, Value, C, L, R>(
 	session: SessionClass<S, Value, C, L>,
 	domains: readonly Mountable<R>[] = [],
-): Effect.Effect<Dynamic<never>, never, ModuleServices | C | L | Exclude<R, S>> {
-	return Effect.as(supervise(session, domains), { changes: Stream.empty })
+): Effect.Effect<undefined, never, ModuleServices | C | L | Exclude<R, S>> {
+	return Effect.as(supervise(session, domains), undefined)
 }

@@ -10,6 +10,7 @@ import type { DomainServices } from './domain.ts'
 import { type Form, actionFields, feedbackFields } from './fields.ts'
 import { type ButtonHost, follow } from './follow.ts'
 import { Json } from './json.ts'
+import type { LiveForm } from './live-form.ts'
 import { ModuleContext } from './module-context.ts'
 
 type NoFields = Schema.Struct<{}>
@@ -37,6 +38,11 @@ export interface Host extends ButtonHost {
 interface Control<Id extends string> {
 	readonly id: Id
 }
+// Drawn again when its choices change, while its callbacks stay the same.
+export interface Installable<Definition> extends Control<string> {
+	readonly form: Form
+	install(host: Host, form: LiveForm): () => Definition
+}
 // Options can be left out when the control has none.
 type Arguments<Input> = {} extends Input ? [options?: Input] : [options: Input]
 type Encoded = Effect.Effect<JsonObject, Schema.SchemaError>
@@ -56,56 +62,50 @@ export interface FeedbackUse<Id extends string = string> {
 }
 
 // Methods let a list hold controls with different inputs, while callers still see each one's own.
-export interface Action<Id extends string, Input, E = Message, R = DomainServices | ActionContext> extends Control<Id> {
+export interface Action<Id extends string, Input, E = Message, R = DomainServices | ActionContext>
+	extends Control<Id>, Installable<ActionDefinition> {
+	readonly id: Id
 	run(input: Input, event?: Omit<CompanionActionEvent, 'options'>): Effect.Effect<void, E, R>
 	/** Chooses the options, for a preset. */
 	with(...options: Arguments<Input>): ActionUse<Id>
-	install(host: Host): ActionDefinition
 }
-export interface Feedback<Id extends string, Input, E = Message, R = DomainServices> extends Control<Id> {
+export interface Feedback<Id extends string, Input, E = Message, R = DomainServices>
+	extends Control<Id>, Installable<FeedbackDefinition> {
+	readonly id: Id
 	when(input: Input, event?: Omit<CompanionFeedbackInfo, 'options'>): Stream.Stream<boolean, E, R>
 	/** Chooses the options, for a preset. */
 	with(...options: Arguments<Input>): FeedbackUse<Id>
-	install(host: Host): FeedbackDefinition
 }
-export interface Value<
-	Id extends string,
-	Input,
-	Result = unknown,
-	E = Message,
-	R = DomainServices,
-> extends Control<Id> {
+export interface Value<Id extends string, Input, Result = unknown, E = Message, R = DomainServices>
+	extends Control<Id>, Installable<FeedbackDefinition> {
+	readonly id: Id
 	from(input: Input, event?: Omit<CompanionFeedbackInfo, 'options'>): Stream.Stream<Result, E, R>
-	install(host: Host): FeedbackDefinition
 }
 
-function callback<Input, Result, Output, Event extends { options: unknown }, E extends Message, R>(
-	{ module, lifetime, callbacks }: Host,
+// What an action does when it is pressed.
+function pressed<Input, E extends Message, R>(
+	{ module, lifetime, callbacks, sendChanges }: Host,
+	form: LiveForm,
 	id: string,
-	control: {
-		readonly options: Schema.Decoder<Input>
-		readonly run: Run<Input, Result, Event, E, R>
-		readonly fallback: Output
-		readonly encode: (result: Result) => Effect.Effect<Output, Schema.SchemaError>
-	},
+	options: Schema.Decoder<Input>,
+	run: Run<Input, void, CompanionActionEvent, E, R>,
 ) {
-	const decode = Json.decode(control.options)
-	const stop = (message: string) =>
-		Effect.logWarning(message).pipe(Effect.annotateLogs({ endpoint: id }), Effect.as(control.fallback))
-	return (event: Event) =>
+	const decode = Json.decode(options)
+	const stop = (message: string) => Effect.logWarning(message).pipe(Effect.annotateLogs({ endpoint: id }))
+	return (event: CompanionActionEvent) =>
 		Effect.suspend(() => {
 			if (Predicate.isTagged(lifetime.state, 'Closed')) {
-				return Effect.succeed(control.fallback)
+				return Effect.void
 			}
-			const run = decode(event.options).pipe(
-				Effect.flatMap((input) => control.run(input, event)),
+			const action = Effect.fromResult(form.read(event.options)).pipe(
+				Effect.flatMap(decode),
+				Effect.flatMap((input) => run(input, event).pipe(Effect.ensuring(sendChanges))),
 				Effect.provideService(ModuleContext, module),
-				Effect.flatMap(control.encode),
 				Effect.catch((error) => stop(error.message)),
 			)
 			// A callback belongs to both the SDK request and the mounted domain.
 			return Effect.uninterruptibleMask((restore) =>
-				Effect.forkIn(restore(run), callbacks, { startImmediately: true }).pipe(
+				Effect.forkIn(restore(action), callbacks, { startImmediately: true }).pipe(
 					Effect.flatMap((fiber) =>
 						restore(Fiber.await(fiber)).pipe(
 							Effect.onInterrupt(() => Fiber.interrupt(fiber)),
@@ -125,17 +125,18 @@ function callback<Input, Result, Output, Event extends { options: unknown }, E e
 		})
 }
 
-const followed = <Input, Result, Output, E extends Message, R>(
+const followed = <Input, Result, Output, E extends Message, R extends DomainServices>(
 	host: Host,
+	form: LiveForm,
 	id: string,
 	{
 		source,
 		...control
-	}: Omit<Parameters<typeof follow<Input, Result, Output, E, R>>[2], 'source'> & {
+	}: Omit<Parameters<typeof follow<Input, Result, Output, E, R>>[3], 'source'> & {
 		readonly source: Follow<Input, Result, E, R>
 	},
 ) =>
-	follow(host, id, {
+	follow(host, form, id, {
 		...control,
 		source: (input, event) => source(input, event).pipe(Stream.provideService(ModuleContext, host.module)),
 	})
@@ -163,17 +164,12 @@ export const Action = {
 		return {
 			id,
 			run,
+			form: options,
 			with: (input = {}) => ({ kind: 'action', control: { id }, options: encode(input) }),
-			install: (host) => ({
-				name,
-				options: actionFields(options),
-				callback: callback(host, id, {
-					options,
-					run: (input, event) => run(input, event).pipe(Effect.ensuring(host.sendChanges)),
-					fallback: undefined,
-					encode: Effect.succeed,
-				}),
-			}),
+			install: (host, form) => {
+				const callback = pressed(host, form, id, options, run)
+				return () => ({ name, options: actionFields(options, form.choices), callback })
+			},
 		}
 	},
 }
@@ -203,14 +199,23 @@ export const Feedback = {
 		return {
 			id,
 			when,
+			form: options,
 			with: (input = {}) => ({ kind: 'feedback', control: { id }, options: encode(input), style }),
-			install: (host) => ({
-				type: 'boolean',
-				name,
-				options: feedbackFields(options),
-				defaultStyle: style,
-				...followed(host, id, { options, source: when, fallback: false, encode: Effect.succeed }),
-			}),
+			install: (host, form) => {
+				const buttons = followed(host, form, id, {
+					options,
+					source: when,
+					fallback: false,
+					encode: Effect.succeed,
+				})
+				return () => ({
+					type: 'boolean',
+					name,
+					options: feedbackFields(options, form.choices),
+					defaultStyle: style,
+					...buttons,
+				})
+			},
 		}
 	},
 }
@@ -237,12 +242,16 @@ export const Value = {
 		return {
 			id,
 			from,
-			install: (host) => ({
-				type: 'value',
-				name,
-				options: feedbackFields(options),
-				...followed(host, id, { options, source: from, fallback: null, encode: Json.encode(result) }),
-			}),
+			form: options,
+			install: (host, form) => {
+				const buttons = followed(host, form, id, {
+					options,
+					source: from,
+					fallback: null,
+					encode: Json.encode(result),
+				})
+				return () => ({ type: 'value', name, options: feedbackFields(options, form.choices), ...buttons })
+			},
 		}
 	},
 }

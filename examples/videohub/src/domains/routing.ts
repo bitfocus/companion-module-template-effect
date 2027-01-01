@@ -2,42 +2,31 @@ import { Effect, Option, Schema, Stream } from 'effect'
 import { Action, Domain, Feedback, Preset } from '../../../../src/module-api/index.ts'
 import { Color } from '../colors.ts'
 import { commands } from '../hub/commands.ts'
-import type { InputId, OutputId, Port, Ports } from '../config.ts'
-import { ignoreLock, labelOf, portField, portVariables } from '../fields.ts'
+import type { InputId, OutputId } from '../config.ts'
+import { ignoreLock, labelOf, portField } from '../fields.ts'
 import { Hub } from '../hub/state.ts'
+import { type Port, livePorts } from '../ports.ts'
 import { Problem } from '../problem.ts'
 import { labelText } from './labels.ts'
 
 const presetPorts = 40
 
 // Routes one named source to one named destination.
-export const routing = Effect.fn('Routing')(function* (ports: Ports) {
-	const { inputs, outputs } = ports
+export const routing = Effect.gen(function* () {
+	const ports = yield* livePorts
 	const { video } = yield* Hub
-	const { route, routePrevious } = yield* commands(ports)
-	const sources = yield* portVariables(outputs, [
-		{
-			key: (id) => `output_${id}_input`,
-			title: (id) => `Label of input routed to output ${id}`,
-			show: (routes: ReadonlyMap<OutputId, InputId>, id) => labelOf(inputs, routes.get(id)),
-		},
-		{
-			key: (id) => `output_${id}_input_id`,
-			title: (id) => `Id of input routed to output ${id}`,
-			show: (routes: ReadonlyMap<OutputId, InputId>, id) => routes.get(id) ?? '?',
-		},
-	])
-	const destination = portField('Destination', outputs)
+	const { route, routePrevious } = yield* commands
+	const destination = portField('Destination', ports.outputs)
 
 	const Route = Action.make('route', {
 		name: 'Video: Route source to destination',
-		options: Schema.Struct({ source: portField('Source', inputs), destination, ignore_lock: ignoreLock }),
+		options: Schema.Struct({ source: portField('Source', ports.inputs), destination, ignore_lock: ignoreLock }),
 		run: ({ source, destination, ignore_lock }) => route(destination, source, ignore_lock),
 	})
 	const RouteRouted = Action.make('route_routed', {
 		name: 'Video: Route source to destination, based on another destination',
 		options: Schema.Struct({
-			source_routed_to_destination: portField('Destination to take routed source from', outputs),
+			source_routed_to_destination: portField('Destination to take routed source from', ports.outputs),
 			destination,
 			ignore_lock: ignoreLock,
 		}),
@@ -56,7 +45,7 @@ export const routing = Effect.fn('Routing')(function* (ports: Ports) {
 	})
 	const Routed = Feedback.make('input_bg', {
 		name: 'Video: Destination has specific source routed',
-		options: Schema.Struct({ input: portField('Source', inputs), output: destination }),
+		options: Schema.Struct({ input: portField('Source', ports.inputs), output: destination }),
 		style: { bgcolor: Color.yellow, color: Color.black },
 		when: ({ input, output }) => video.routes.follow(output).pipe(Stream.map(Option.contains(input))),
 	})
@@ -84,13 +73,27 @@ export const routing = Effect.fn('Routing')(function* (ports: Ports) {
 	}
 
 	return Domain.make('Routing', {
-		variables: sources.variables,
+		variables: Stream.zipLatestWith(ports.changes, video.routes.changes, ({ inputs, outputs }, routes) =>
+			outputs.flatMap(({ id }) => [
+				{
+					id: `output_${id}_input`,
+					name: `Label of input routed to output ${id}`,
+					value: labelOf(inputs, routes.get(id)),
+				},
+				{
+					id: `output_${id}_input_id`,
+					name: `Id of input routed to output ${id}`,
+					value: routes.get(id) ?? '?',
+				},
+			]),
+		),
 		actions: [Route, RouteRouted, RouteToPrevious],
 		feedbacks: [Routed],
 		// Every source on every destination adds up, so a large hub gets presets for its first ports only.
-		presets: outputs
-			.slice(0, presetPorts)
-			.flatMap((output) => inputs.slice(0, presetPorts).flatMap((input) => routePresets(output, input))),
-		reactions: [video.routes.changes.pipe(Stream.runForEach(sources.show))],
+		presets: Stream.map(ports.changes, ({ inputs, outputs }) =>
+			outputs
+				.slice(0, presetPorts)
+				.flatMap((output) => inputs.slice(0, presetPorts).flatMap((input) => routePresets(output, input))),
+		),
 	})
 })

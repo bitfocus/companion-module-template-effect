@@ -2,27 +2,20 @@ import { Effect, Option, Schema, Stream } from 'effect'
 import { Action, Domain, Feedback, Preset } from '../../../../src/module-api/index.ts'
 import { Color } from '../colors.ts'
 import { commands } from '../hub/commands.ts'
-import type { OutputId, Ports } from '../config.ts'
-import { lockFields, parseLockState, portField, portVariables } from '../fields.ts'
+import { lockFields, parseLockState, portField } from '../fields.ts'
 import { Hub, type Lock, isLocked } from '../hub/state.ts'
+import { livePorts } from '../ports.ts'
 import { labelText } from './labels.ts'
 
 export const lockText = (lock: Lock | undefined) =>
 	lock ? { unlocked: 'Unlocked', ours: 'Owned', others: 'Locked' }[lock] : '?'
 
 // A locked destination keeps its source until it is unlocked.
-export const locks = Effect.fn('Locks')(function* (ports: Ports) {
-	const { outputs } = ports
+export const locks = Effect.gen(function* () {
+	const ports = yield* livePorts
 	const { video } = yield* Hub
-	const { lock } = yield* commands(ports)
-	const states = yield* portVariables(outputs, [
-		{
-			key: (id) => `output_${id}_lock_state`,
-			title: (id) => `Lock state of output ${id}`,
-			show: (locks: ReadonlyMap<OutputId, Lock>, id) => lockText(locks.get(id)),
-		},
-	])
-	const output = portField('Destination', outputs)
+	const { lock } = yield* commands
+	const output = portField('Destination', ports.outputs)
 
 	const ChangeLock = Action.make('lock_output', {
 		name: 'Lock: Change destination lock state',
@@ -38,17 +31,24 @@ export const locks = Effect.fn('Locks')(function* (ports: Ports) {
 	})
 
 	return Domain.make('Locks', {
-		variables: states.variables,
+		variables: Stream.zipLatestWith(ports.outputs, video.locks.changes, (outputs, locks) =>
+			outputs.map(({ id }) => ({
+				id: `output_${id}_lock_state`,
+				name: `Lock state of output ${id}`,
+				value: lockText(locks.get(id)),
+			})),
+		),
 		actions: [ChangeLock],
 		feedbacks: [Locked],
-		presets: outputs.map(({ id, label }) =>
-			Preset.make(`lock_${id}`, {
-				name: `Lock ${label}`,
-				text: `Lock\n${labelText.output(id)}`,
-				press: ChangeLock.with({ output: id, lock_state: 'T', ignore_lock: false }),
-				when: Locked.with({ output: id }),
-			}),
+		presets: Stream.map(ports.outputs, (outputs) =>
+			outputs.map(({ id, label }) =>
+				Preset.make(`lock_${id}`, {
+					name: `Lock ${label}`,
+					text: `Lock\n${labelText.output(id)}`,
+					press: ChangeLock.with({ output: id, lock_state: 'T', ignore_lock: false }),
+					when: Locked.with({ output: id }),
+				}),
+			),
 		),
-		reactions: [video.locks.changes.pipe(Stream.runForEach(states.show))],
 	})
 })

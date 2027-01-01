@@ -1,43 +1,20 @@
 import { Effect, Option, Schema, Stream } from 'effect'
-import { Action, Domain, Feedback, Preset } from '../../../../src/module-api/index.ts'
+import { Action, Domain, Feedback, Preset, Variables } from '../../../../src/module-api/index.ts'
 import { Color } from '../colors.ts'
 import { commands } from '../hub/commands.ts'
-import type { Ports, SerialId } from '../config.ts'
-import { ignoreLock, labelField, labelOf, lockFields, parseLockState, portField, portVariables } from '../fields.ts'
-import { Hub, type Lock, isLocked } from '../hub/state.ts'
+import type { SerialId } from '../config.ts'
+import { ignoreLock, labelField, labelOf, lockFields, parseLockState, portField } from '../fields.ts'
+import { Hub, isLocked } from '../hub/state.ts'
+import { livePorts } from '../ports.ts'
 import { lockText } from './locks.ts'
 
-interface Shown {
-	readonly routes: ReadonlyMap<SerialId, SerialId>
-	readonly locks: ReadonlyMap<SerialId, Lock>
-}
+const labelKey = (id: SerialId) => `serial_${id}`
 
 // Serial ports have labels, routes and locks of their own. Only some hubs have them.
-export const serial = Effect.fn('Serial')(function* (ports: Ports) {
-	const { serials } = ports
+export const serial = Effect.gen(function* () {
+	const { serials } = yield* livePorts
 	const { serial } = yield* Hub
-	const { routeSerial, lockSerial, renameSerial } = yield* commands(ports)
-	const labels = yield* portVariables(serials, [
-		{
-			key: (id) => `serial_${id}`,
-			title: (id) => `Label of serial port ${id}`,
-			show: (_: Shown, id) => labelOf(serials, id),
-		},
-		{
-			key: (id) => `serial_${id}_route`,
-			title: (id) => `Label of serial routed to serial port ${id}`,
-			show: ({ routes }: Shown, id) => labelOf(serials, routes.get(id)),
-		},
-		{
-			key: (id) => `serial_${id}_lock_state`,
-			title: (id) => `Lock state of serial ${id}`,
-			show: ({ locks }: Shown, id) => lockText(locks.get(id)),
-		},
-	])
-	const shown = Stream.zipLatestWith(serial.routes.changes, serial.locks.changes, (routes, locks) => ({
-		routes,
-		locks,
-	}))
+	const { routeSerial, lockSerial, renameSerial } = yield* commands
 
 	const Rename = Action.make('rename_serial', {
 		name: 'Serial: Rename port',
@@ -73,22 +50,40 @@ export const serial = Effect.fn('Serial')(function* (ports: Ports) {
 	})
 
 	return Domain.make('Serial ports', {
-		variables: labels.variables,
+		variables: serials.pipe(
+			Stream.zipLatest(serial.routes.changes),
+			Stream.zipLatestWith(serial.locks.changes, ([serials, routes], locks) =>
+				serials.flatMap(({ id, label }) => [
+					{ id: labelKey(id), name: `Label of serial port ${id}`, value: label },
+					{
+						id: `serial_${id}_route`,
+						name: `Label of serial routed to serial port ${id}`,
+						value: labelOf(serials, routes.get(id)),
+					},
+					{
+						id: `serial_${id}_lock_state`,
+						name: `Lock state of serial ${id}`,
+						value: lockText(locks.get(id)),
+					},
+				]),
+			),
+		),
 		actions: [Rename, Route, ChangeLock],
 		feedbacks: [Routed, Locked],
-		presets: serials.flatMap((output) =>
-			serials
-				.filter(({ id }) => id !== output.id)
-				.map((input) =>
-					Preset.make(`route_serial_${output.id}_${input.id}`, {
-						name: `${input.label} to ${output.label}`,
-						group: `To ${output.id}: ${output.label}`,
-						text: labels.variables.text(`serial_${input.id}`),
-						press: Route.with({ source: input.id, destination: output.id, ignore_lock: false }),
-						when: Routed.with({ input: input.id, output: output.id }),
-					}),
-				),
+		presets: Stream.map(serials, (serials) =>
+			serials.flatMap((output) =>
+				serials
+					.filter(({ id }) => id !== output.id)
+					.map((input) =>
+						Preset.make(`route_serial_${output.id}_${input.id}`, {
+							name: `${input.label} to ${output.label}`,
+							group: `To ${output.id}: ${output.label}`,
+							text: Variables.text(labelKey(input.id)),
+							press: Route.with({ source: input.id, destination: output.id, ignore_lock: false }),
+							when: Routed.with({ input: input.id, output: output.id }),
+						}),
+					),
+			),
 		),
-		reactions: [shown.pipe(Stream.runForEach(labels.show))],
 	})
 })

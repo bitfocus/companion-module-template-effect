@@ -1,24 +1,19 @@
-import { Context, Effect, Layer, Option, Schema, Stream, SubscriptionRef } from 'effect'
+import { Effect, Option, Schema, Stream, SubscriptionRef } from 'effect'
 import { Action, Domain, Feedback, Field, Preset, Variables } from '../../../../src/module-api/index.ts'
 import { Color } from '../colors.ts'
 import { commands } from '../hub/commands.ts'
-import { ConfigValues, type InputId, type OutputId, type Ports } from '../config.ts'
-import { Shown, ignoreLock, labelOf, portField, step, stepFields } from '../fields.ts'
+import { ConfigValues, type InputId, type OutputId } from '../config.ts'
+import { Shown, ignoreLock, labelOf, portChoices, portField, step, stepFields } from '../fields.ts'
 import { Hub } from '../hub/state.ts'
+import { livePorts } from '../ports.ts'
 import { Problem } from '../problem.ts'
 import { labelText } from './labels.ts'
 
+// What is selected on the buttons.
 interface Selected {
 	readonly destination?: OutputId | undefined
 	// The route that waits for TAKE.
 	readonly queued?: { readonly destination: OutputId; readonly source: InputId } | undefined
-}
-
-/** What is selected on the buttons. It outlives the controls, which are rebuilt when a label changes. */
-export class Selection extends Context.Service<Selection, SubscriptionRef.SubscriptionRef<Selected>>()(
-	'videohub/Selection',
-) {
-	static readonly layer = Layer.effect(this, SubscriptionRef.make<Selected>({}))
 }
 
 const State = Schema.Struct({
@@ -31,12 +26,12 @@ const State = Schema.Struct({
 })
 
 // Select a destination first, and then a source for it. This is how a router panel works.
-export const selection = Effect.fn('Selection')(function* (ports: Ports) {
-	const { inputs, outputs } = ports
+export const selection = Effect.gen(function* () {
+	const ports = yield* livePorts
 	const { video } = yield* Hub
-	const { route } = yield* commands(ports)
+	const { route } = yield* commands
 	const settings = yield* ConfigValues
-	const selected = yield* Selection
+	const selected = yield* SubscriptionRef.make<Selected>({})
 	const state = yield* Variables.make(State)
 	const changes = SubscriptionRef.changes(selected)
 	// The source on the selected destination. It moves along when another one is selected.
@@ -49,6 +44,7 @@ export const selection = Effect.fn('Selection')(function* (ports: Ports) {
 	)
 
 	const show = Effect.gen(function* () {
+		const { inputs, outputs } = yield* ports.now
 		const { destination, queued } = yield* SubscriptionRef.get(selected)
 		const source = destination && Option.getOrUndefined(yield* video.routes.get(destination))
 		yield* state.publish({
@@ -80,13 +76,16 @@ export const selection = Effect.fn('Selection')(function* (ports: Ports) {
 			: route(destination, source, ignoreLock)
 	})
 
-	const destinations: readonly { id: OutputId | 'selected'; label: string }[] = outputs.map(({ id, label }) => ({
-		id,
-		label: `${id}: ${label}`,
-	}))
-	const Destination = Schema.Struct({ destination: portField('Destination', outputs) })
-	const Input = Schema.Struct({ input: portField('Source', inputs) })
-	const Output = Schema.Struct({ output: portField('Destination', outputs) })
+	const destinations = Stream.map(
+		ports.outputs,
+		(outputs): readonly { id: OutputId | 'selected'; label: string }[] => [
+			{ id: 'selected', label: 'Selected Destination' },
+			...portChoices(outputs),
+		],
+	)
+	const Destination = Schema.Struct({ destination: portField('Destination', ports.outputs) })
+	const Input = Schema.Struct({ input: portField('Source', ports.inputs) })
+	const Output = Schema.Struct({ output: portField('Destination', ports.outputs) })
 	const queuedStyle = { bgcolor: Color.red, color: Color.white }
 	const clearQueue = change(({ destination }) => ({ destination }))
 
@@ -98,29 +97,26 @@ export const selection = Effect.fn('Selection')(function* (ports: Ports) {
 	const StepDestination = Action.make('select_destination_step', {
 		name: 'Video: Step selected destination',
 		options: Schema.Struct(stepFields),
-		run: ({ offset, wrap }) =>
-			Effect.flatMap(SubscriptionRef.get(selected), ({ destination }) =>
-				select(step(outputs, destination, offset, wrap)),
-			),
+		run: Effect.fn('Selection.stepDestination')(function* ({ offset, wrap }) {
+			const { outputs } = yield* ports.now
+			const { destination } = yield* SubscriptionRef.get(selected)
+			yield* select(yield* step(outputs, destination, offset, wrap))
+		}),
 	})
 	const RouteSource = Action.make('route_source', {
 		name: 'Video: Route source to selected destination',
-		options: Schema.Struct({ source: portField('Source', inputs), ignore_lock: ignoreLock }),
+		options: Schema.Struct({ source: portField('Source', ports.inputs), ignore_lock: ignoreLock }),
 		run: ({ source, ignore_lock }) =>
 			Effect.flatMap(requireSelected, (destination) => routeOrQueue(destination, source, ignore_lock)),
 	})
 	const StepSource = Action.make('route_source_step', {
 		name: 'Video: Step source routed to destination',
 		options: Schema.Struct({
-			destination: Field.dropdown({
-				label: 'Destination',
-				choices: [{ id: 'selected', label: 'Selected Destination' }, ...destinations],
-				default: 'selected',
-			}),
+			destination: Field.dropdown({ label: 'Destination', choices: destinations }),
 			...stepFields,
 			ignore_lock: ignoreLock,
 		}),
-		run: Effect.fn('Selection.step')(function* ({ destination: choice, offset, wrap, ignore_lock }) {
+		run: Effect.fn('Selection.stepSource')(function* ({ destination: choice, offset, wrap, ignore_lock }) {
 			const destination = choice === 'selected' ? yield* requireSelected : choice
 			const { queued } = yield* SubscriptionRef.get(selected)
 			// Each turn of an encoder continues from the source that already waits.
@@ -128,7 +124,8 @@ export const selection = Effect.fn('Selection')(function* (ports: Ports) {
 				queued?.destination === destination
 					? queued.source
 					: Option.getOrUndefined(yield* video.routes.get(destination))
-			yield* routeOrQueue(destination, step(inputs, current, offset, wrap), ignore_lock)
+			const { inputs } = yield* ports.now
+			yield* routeOrQueue(destination, yield* step(inputs, current, offset, wrap), ignore_lock)
 		}),
 	})
 	const Take = Action.make('take', {
@@ -185,7 +182,7 @@ export const selection = Effect.fn('Selection')(function* (ports: Ports) {
 		variables: state,
 		actions: [SelectDestination, StepDestination, RouteSource, StepSource, Take, Clear],
 		feedbacks: [DestinationSelected, SourceSelected, Queued, SourceQueued, DestinationQueued],
-		presets: [
+		presets: Stream.map(ports.changes, ({ inputs, outputs }) => [
 			Preset.make('take', { name: 'Take', group: 'Actions', text: 'Take', press: take, when: Queued.with() }),
 			Preset.make('clear', {
 				name: 'Clear',
@@ -228,7 +225,8 @@ export const selection = Effect.fn('Selection')(function* (ports: Ports) {
 					when: [SourceSelected.with({ input: id }), SourceQueued.with({ input: id })],
 				}),
 			),
-		],
-		reactions: [routed.pipe(Stream.runForEach(() => show))],
+		]),
+		// The labels of the ports can change too.
+		reactions: [Stream.merge(routed, ports.changes).pipe(Stream.runForEach(() => show))],
 	})
 })

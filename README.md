@@ -73,8 +73,8 @@ export default Module.make({
 When domains share a service, add its layer. A test can then replace it with a substitute. [The Videohub example](examples/videohub/src/main.ts) does this for the state of the hub:
 
 ```ts
-layer: Layer.mergeAll(Hub.layer, Selection.layer),
-domains: [controls, Videohub.whileConnected([sync])],
+layer: Hub.layer,
+domains: [selection, routing, locks, labels, files, serial, Videohub.whileConnected([sync])],
 ```
 
 ## Domains
@@ -125,7 +125,44 @@ export const lamp = Effect.gen(function* () {
 
 The first argument is the ID that Companion saves with each button, so never change it in a published module. [The counter](src/domains/counter.ts) uses all of these. List it under `domains` in `main.ts`, in the order people should see them.
 
-**When the device decides which controls exist,** build them with `Domain.dynamic(stream, build)`, as [the sources](src/domains/sources.ts) do. Keep state that has to survive a rebuild outside `build`. An action that is already running finishes, but it can no longer change variables.
+### When the device decides
+
+A device often decides how many inputs there are and what they are called. Give the parts that depend on it a stream instead of a list. The rest of the domain keeps running when it changes:
+
+```ts
+export const sources = Effect.gen(function* () {
+	const { changes } = yield* ConfigValues.select(sourceChoices) // a stream of the sources
+
+	const SelectSource = Action.make('selectSource', {
+		name: 'Select source',
+		options: Schema.Struct({ source: Field.dropdown({ label: 'Source', choices: changes }) }),
+		run: ({ source }) => select(source),
+	})
+
+	return Domain.make('Sources', {
+		actions: [SelectSource],
+		variables: Stream.map(changes, (sources) =>
+			sources.map(({ id, label }) => ({ id: `source_${id}`, name: `Source ${id}`, value: label })),
+		),
+		presets: Stream.map(changes, (sources) =>
+			sources.map(({ id, label }) =>
+				Preset.make(`select_${id}`, {
+					name: label,
+					text: Variables.text(`source_${id}`),
+					press: SelectSource.with({ source: id }),
+				}),
+			),
+		),
+	})
+})
+```
+
+- **Dropdowns:** the default is the first choice, unless you give a `default`. An action or feedback is hidden while its dropdown has nothing to choose from. A button whose choice disappears turns off, and continues when it is back.
+- **Variables:** each one has an `id`, a `name` and a `value`. Combine streams with `Stream.zipLatestWith` when the value comes from somewhere else, as [the routes of the Videohub](examples/videohub/src/domains/routing.ts) do.
+- **Actions and feedbacks** can be a stream as well, for a device that decides which ones there are. Most modules only need live choices. An action that is already running finishes, also when it is no longer in the list.
+- Companion gets the whole list again when names or choices change, so use these streams for what a device _has_. For what it is _doing_, use the values of variables and feedbacks.
+
+[The sources](src/domains/sources.ts) are a complete example.
 
 ### Presets
 
@@ -203,7 +240,7 @@ When both come from a session, use [`RemoteSession.subscription`](#follow-a-valu
 
 ## Variables
 
-`Variables.make(schema)` creates typed variables. They remember their latest values, so they can also hold the state of the domain. Return them as `variables`, or Companion never sees them. `state.text('level')` shows one in the text of a preset, and `Variables.text('level')` one from another domain.
+`Variables.make(schema)` creates typed variables. They remember their latest values, so they can also hold the state of the domain. Return them as `variables`, or Companion never sees them. `state.text('level')` shows one in the text of a preset, and `Variables.text('level')` one from another domain. When the device decides which ones exist, [use a stream](#when-the-device-decides) instead.
 
 ```ts
 state.update({ level: 5 }) // some of the values
@@ -236,7 +273,7 @@ const urgentMute = (changes: Stream.Stream<Partial<typeof State.Type>>) =>
 
 It can skip elements without losing a value, but it must let one through after the last change.
 
-**With thousands of variables,** prefer `update` and `read`. Their cost does not depend on how many there are. Adding, removing or renaming variables sends the whole list again, so keep the set stable.
+**With thousands of variables,** prefer `update` and `read`. Their cost does not depend on how many there are. Adding, removing or renaming variables sends the whole list again, so do that only when the device itself changes.
 
 ## Settings
 

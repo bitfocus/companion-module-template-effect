@@ -17,7 +17,7 @@ The [README](README.md) explains the API. These are the rules for changing the c
 - Write each control once with `Action.make`, `Feedback.make` or `Value.make`, with its options and behavior together. Give it a name in PascalCase, and use it in presets through `with`. Never change a published ID.
 - Create variables with `Variables.make(schema)`, return them, and let them hold the state they show. Change them with `update`. Choose a `Send` strategy for values that change often.
 - A feedback is a subscription. Give `when` and `from` a stream of the state they show, and never tell Companion to check them by hand. Use a source that starts with its current value. Keep state with many keys in a `LiveMap`, so a button follows only its own. Use `Live.from` when the first value has to be fetched.
-- Use `Domain.dynamic` for discovered controls. Keep state, long-lived subscriptions and frequent value updates outside its builder.
+- When the device decides what exists, give `choices`, `variables` and `presets` a stream, and write each action and feedback once. Use a stream of `actions` or `feedbacks` only when the device decides which of those there are. Keep these streams to what the device has, and show what it is doing with values.
 
 ### Settings
 
@@ -29,7 +29,7 @@ The [README](README.md) explains the API. These are the rules for changing the c
 
 - Describe the remote once with `Session.Service`: how to connect, how to log in, and the incoming and outgoing schemas. Keep other behavior in domains, and let each domain handle the messages it owns.
 - Read settings inside `connect`, `login` and `dependsOn` with `ConfigValues.read(...)`. List what the login depends on in `dependsOn`.
-- Follow a value that needs a subscription with `RemoteSession.subscription`. Create it outside a `Domain.dynamic` builder, so a rebuild keeps it.
+- Follow a value that needs a subscription with `RemoteSession.subscription`.
 - List domains under `domains` by default, so they stay editable while the remote is offline. Use `RemoteSession.send` and the others in them.
 - Give a domain to `RemoteSession.whileConnected` only when it means nothing without a connection. It asks for the session with `yield* RemoteSession`.
 

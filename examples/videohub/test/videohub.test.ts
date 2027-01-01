@@ -390,7 +390,7 @@ await test('labels reach the buttons and the choices, and are remembered while t
 	await press('rename_destination', { destination: 3, label: 'Wall' })
 	await until(() => values.input_1 === 'Jib' && values.output_3 === 'Wall')
 	assert.deepEqual(hub.received, ['INPUT LABELS:\n0 Jib', 'MONITORING OUTPUT LABELS:\n0 Wall'])
-	assert.equal(values.output_1_input, 'Jib')
+	await until(() => values.output_1_input === 'Jib')
 	assert.deepEqual(choices('route', 'destination'), ['1: Program', '2: Preview', '3: Wall'])
 
 	const stored = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(saved.at(-1))

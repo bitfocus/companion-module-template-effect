@@ -114,7 +114,7 @@ const replyTimeout = Duration.seconds(5)
 const writeTimeout = Duration.seconds(10)
 const connectTimeout = Duration.seconds(10)
 const defaultLoginTimeout = Duration.seconds(10)
-// A button that is rebuilt or edited comes back at once. Ending and starting could then overtake each other.
+// A button that is edited comes back at once. Ending and starting could then overtake each other.
 const subscriptionLinger = Duration.seconds(1)
 const inboxCapacity = 4096
 const maxReasons = 20

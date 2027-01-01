@@ -3,17 +3,7 @@ import { test, type TestContext } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
 import { Duration, Effect, Layer, Option, Schema, SchemaTransformation, Stream, SubscriptionRef } from 'effect'
 import type { WebSocket } from 'ws'
-import {
-	ConnectionError,
-	Domain,
-	Field,
-	Module,
-	Session,
-	Status,
-	Transport,
-	Action,
-	Variables,
-} from '../src/module-api/index.ts'
+import { ConnectionError, Domain, Field, Module, Session, Status, Transport, Action } from '../src/module-api/index.ts'
 import { mount } from '../src/module-api/domain.ts'
 import { ModuleContext } from '../src/module-api/module-context.ts'
 import { makeSupervisor } from '../src/module-api/session.ts'
@@ -266,7 +256,7 @@ await test('an invalid TCP port waits for new settings', async (t) => {
 	assert.deepEqual(statuses.slice(1), [[Status.BadConfig, 'Port must be between 1 and 65535']])
 })
 
-await test('an action keeps running when its controls are rebuilt', async (t) => {
+await test('an action keeps running when another one takes its place', async (t) => {
 	const names = await Effect.runPromise(SubscriptionRef.make('first'))
 	const finished: string[] = []
 	const { instance, logs, press } = startModule(
@@ -275,9 +265,9 @@ await test('an action keeps running when its controls are rebuilt', async (t) =>
 			Module.make({
 				config: Port,
 				domains: [
-					Domain.dynamic(SubscriptionRef.changes(names), (name) =>
-						Domain.make('Route', {
-							actions: [
+					Domain.make('Route', {
+						actions: SubscriptionRef.changes(names).pipe(
+							Stream.map((name) => [
 								Action.make('route', {
 									name,
 									run: () =>
@@ -287,9 +277,9 @@ await test('an action keeps running when its controls are rebuilt', async (t) =>
 											}),
 										),
 								}),
-							],
-						}),
-					),
+							]),
+						),
+					}),
 				],
 			}),
 		),
@@ -519,44 +509,6 @@ await test('reactions of a session run exactly as long as the connection', async
 	assert.equal(running, 1)
 	await instance.destroy()
 	assert.equal(running, 0)
-})
-
-await test('an action from rebuilt controls cannot publish over the new ones', async (t) => {
-	const names = await Effect.runPromise(SubscriptionRef.make('old'))
-	const { instance, press, values } = startModule(
-		t,
-		toCompanion(
-			Module.make({
-				config: Port,
-				domains: [
-					Domain.dynamic(SubscriptionRef.changes(names), (name) =>
-						Effect.map(Variables.make(Schema.Struct({ label: Schema.String })), (state) =>
-							Domain.make('Route', {
-								variables: state,
-								actions: [
-									Action.make('route', {
-										name,
-										run: () =>
-											Effect.andThen(
-												Effect.sleep(Duration.millis(60)),
-												state.publish({ label: name }),
-											),
-									}),
-								],
-								reactions: [state.publish({ label: name })],
-							}),
-						),
-					),
-				],
-			}),
-		),
-	)
-	await instance.init({}, true)
-	await wait(20)
-	const running = press('route')
-	await Effect.runPromise(SubscriptionRef.set(names, 'new'))
-	await running
-	assert.equal(values.label, 'new')
 })
 
 await test('a form save that finishes late does not undo a newer save by the module', async (t) => {

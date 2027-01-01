@@ -8,15 +8,15 @@ It has been tested against [a fake hub](test/fake-hub.ts), not against real hard
 | ------------------------------------------------ | -------------------------------------------------------------------- |
 | [main.ts](src/main.ts)                           | What the module consists of                                          |
 | [config.ts](src/config.ts)                       | The settings, and the ports that are remembered                      |
+| [ports.ts](src/ports.ts)                         | The ports of the hub, now and as they change                         |
 | [hub/protocol.ts](src/hub/protocol.ts)           | The text blocks of the Videohub protocol, as schemas                 |
 | [hub/session.ts](src/hub/session.ts)             | The session: where to connect, the login, the heartbeat and `change` |
 | [hub/state.ts](src/hub/state.ts)                 | The routes, locks and history that the hub has reported              |
 | [hub/commands.ts](src/hub/commands.ts)           | Everything the module asks of the hub                                |
-| [fields.ts](src/fields.ts)                       | Options and variables that the domains share                         |
+| [fields.ts](src/fields.ts)                       | Options that the domains share                                       |
 | [colors.ts](src/colors.ts)                       | The colors that buttons use                                          |
 | [route-file.ts](src/route-file.ts)               | Reads and writes route files                                         |
 | [domains/sync.ts](src/domains/sync.ts)           | Runs during a session, and keeps what we know up to date             |
-| [domains/controls.ts](src/domains/controls.ts)   | Builds the domains below again when the ports change                 |
 | [domains/routing.ts](src/domains/routing.ts)     | Routes a source to a destination                                     |
 | [domains/selection.ts](src/domains/selection.ts) | Selects a destination, then a source, with TAKE and encoders         |
 | [domains/locks.ts](src/domains/locks.ts)         | Locks destinations                                                   |

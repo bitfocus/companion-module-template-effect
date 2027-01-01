@@ -1,8 +1,9 @@
-import { Effect, Schema } from 'effect'
+import { Effect, Schema, Stream } from 'effect'
 import { Action, Domain, Variables } from '../../../../src/module-api/index.ts'
 import { commands } from '../hub/commands.ts'
-import type { InputId, OutputId, Ports } from '../config.ts'
-import { Shown, labelField, portField } from '../fields.ts'
+import type { InputId, OutputId } from '../config.ts'
+import { labelField, portField } from '../fields.ts'
+import { livePorts } from '../ports.ts'
 
 const inputKey = (id: InputId) => `input_${id}`
 const outputKey = (id: OutputId) => `output_${id}`
@@ -14,30 +15,29 @@ export const labelText = {
 }
 
 // Shows the labels of the hub, and changes them.
-export const labels = Effect.fn('Labels')(function* (ports: Ports) {
-	const { inputs, outputs } = ports
-	const { renameInput, renameOutput } = yield* commands(ports)
-	const all = [
-		...inputs.map(({ id, label }) => ({ key: inputKey(id), title: `Label of input ${id}`, label })),
-		...outputs.map(({ id, label }) => ({ key: outputKey(id), title: `Label of output ${id}`, label })),
-	]
-	const state = yield* Variables.make(
-		Schema.Struct(Object.fromEntries(all.map(({ key, title }) => [key, Shown.annotate({ title })]))),
-	)
+export const labels = Effect.gen(function* () {
+	const ports = yield* livePorts
+	const { renameInput, renameOutput } = yield* commands
+
 	const RenameDestination = Action.make('rename_destination', {
 		name: 'Video: Rename destination',
-		options: Schema.Struct({ destination: portField('Destination', outputs), label: labelField('Dest name') }),
+		options: Schema.Struct({
+			destination: portField('Destination', ports.outputs),
+			label: labelField('Dest name'),
+		}),
 		run: ({ destination, label }) => renameOutput(destination, label),
 	})
 	const RenameSource = Action.make('rename_source', {
 		name: 'Video: Rename source',
-		options: Schema.Struct({ source: portField('Source', inputs), label: labelField('Src name') }),
+		options: Schema.Struct({ source: portField('Source', ports.inputs), label: labelField('Src name') }),
 		run: ({ source, label }) => renameInput(source, label),
 	})
 
 	return Domain.make('Labels', {
-		variables: state,
+		variables: Stream.map(ports.changes, ({ inputs, outputs }) => [
+			...inputs.map(({ id, label }) => ({ id: inputKey(id), name: `Label of input ${id}`, value: label })),
+			...outputs.map(({ id, label }) => ({ id: outputKey(id), name: `Label of output ${id}`, value: label })),
+		]),
 		actions: [RenameDestination, RenameSource],
-		reactions: [state.publish(Object.fromEntries(all.map(({ key, label }) => [key, label])))],
 	})
 })

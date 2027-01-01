@@ -1,0 +1,35 @@
+{
+	"$schema": "../../../node_modules/@companion-module/base/assets/manifest.schema.json",
+	"type": "connection",
+	"id": "example-videohub",
+	"name": "Effect Videohub",
+	"shortname": "Videohub",
+	"description": "An example that controls a Blackmagic Videohub, built with Effect for Companion.",
+	"version": "0.0.0",
+	"license": "MIT",
+	"repository": "git+https://github.com/bitfocus/companion-module-template-effect.git",
+	"bugs": "https://github.com/bitfocus/companion-module-template-effect/issues",
+	"maintainers": [],
+	"runtime": {
+		"type": "node26",
+		"api": "nodejs-ipc",
+		"apiVersion": "0.0.0",
+		"entrypoint": "../dist/examples/videohub/src/entrypoint.js",
+		"permissions": {
+			"filesystem": true
+		}
+	},
+	"legacyIds": [],
+	"manufacturer": "Blackmagic Design",
+	"products": ["Videohub"],
+	"keywords": ["router", "matrix", "effect"],
+	"bonjourQueries": {
+		"bonjourHost": {
+			"type": "blackmagic",
+			"protocol": "tcp",
+			"txt": {
+				"class": "Videohub"
+			}
+		}
+	}
+}

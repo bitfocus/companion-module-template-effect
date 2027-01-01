@@ -1,6 +1,6 @@
 {
 	"extends": "./tsconfig.build.json",
-	"include": ["src/**/*.ts", "test/**/*.ts"],
+	"include": ["src/**/*.ts", "test/**/*.ts", "examples/*/src/**/*.ts", "examples/*/test/**/*.ts"],
 	"compilerOptions": {
 		"rootDir": ".",
 		"noEmit": true

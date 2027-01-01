@@ -1,0 +1,17 @@
+{
+	"name": "example-videohub",
+	"version": "0.1.0",
+	"private": true,
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/bitfocus/companion-module-template-effect.git"
+	},
+	"type": "module",
+	"main": "dist/examples/videohub/src/entrypoint.js",
+	"dependencies": {
+		"@companion-module/base": "~2.1.3",
+		"effect": "^4.2.0",
+		"ws": "^8.23.4"
+	}
+}

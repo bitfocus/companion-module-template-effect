@@ -1,3 +1,4 @@
+import { Layer } from 'effect'
 import { Module } from '../../../src/module-api/index.ts'
 import { ConfigValues } from './config.ts'
 import { files } from './domains/files.ts'
@@ -9,11 +10,12 @@ import { serial } from './domains/serial.ts'
 import { sync } from './domains/sync.ts'
 import { Videohub } from './hub/session.ts'
 import { Hub } from './hub/state.ts'
+import { HubPorts } from './ports.ts'
 
 export default Module.make({
 	config: ConfigValues,
 	// What the hub has reported.
-	layer: Hub.layer,
+	layer: Layer.mergeAll(Hub.layer, HubPorts.layer),
 	domains: [
 		// Stay while the hub is offline, with the ports it had last time.
 		selection,

@@ -5,7 +5,7 @@ import { commands } from '../hub/commands.ts'
 import { ConfigValues, type InputId, type OutputId } from '../config.ts'
 import { Shown, ignoreLock, labelOf, portChoices, portField, step, stepFields } from '../fields.ts'
 import { Hub } from '../hub/state.ts'
-import { livePorts } from '../ports.ts'
+import { HubPorts } from '../ports.ts'
 import { Problem } from '../problem.ts'
 import { labelText } from './labels.ts'
 
@@ -27,7 +27,7 @@ const State = Schema.Struct({
 
 // Select a destination first, and then a source for it. This is how a router panel works.
 export const selection = Effect.gen(function* () {
-	const ports = yield* livePorts
+	const ports = yield* HubPorts
 	const { video } = yield* Hub
 	const { route } = yield* commands
 	const settings = yield* ConfigValues

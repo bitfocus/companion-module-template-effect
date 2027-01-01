@@ -5,7 +5,8 @@ import { Hub, type Lock } from '../hub/state.ts'
 import * as Protocol from '../hub/protocol.ts'
 import { Videohub } from '../hub/session.ts'
 
-const settled = Duration.millis(100)
+// The hub sends everything that belongs together at once.
+const settled = Duration.millis(10)
 const lockOf = { O: 'ours', L: 'others', U: 'unlocked', F: 'unlocked' } as const
 
 type Routes = typeof Protocol.OutputRouting.Type.body
@@ -55,19 +56,21 @@ export const sync = Effect.gen(function* () {
 	yield* Effect.addFinalizer(() => Effect.andThen(video.forget, serial.forget))
 
 	const { model, inputs, outputs, monitors, serials } = session.login
-	const unnamed = (total: number, kind: string): KnownPort[] =>
-		Array.from({ length: total }, (_, index) => ({ label: `${kind} ${index + 1}`, fitted: true }))
-	const fresh: Known = {
+	// Starts from what it had last time, because a slow hub can need a moment to report the names.
+	const before = Option.getOrUndefined(Option.flatMap(yield* settings.get, knownHub))
+	const ports = (total: number, kind: string, known: readonly KnownPort[] = []): KnownPort[] =>
+		Array.from({ length: total }, (_, index) => known.at(index) ?? { label: `${kind} ${index + 1}`, fitted: true })
+	const start: Known = {
 		address: session.address,
 		model,
-		inputs: unnamed(inputs, 'Input'),
-		outputs: unnamed(outputs, 'Output'),
-		monitors: unnamed(monitors, 'Monitor'),
-		serials: unnamed(serials, 'Serial'),
+		inputs: ports(inputs, 'Input', before?.inputs),
+		outputs: ports(outputs, 'Output', before?.outputs),
+		monitors: ports(monitors, 'Monitor', before?.monitors),
+		serials: ports(serials, 'Serial', before?.serials),
 	}
-	// All controls are built from this, so a burst of labels is saved once.
+	// Most controls follow this, so labels that arrive together are saved once.
 	const descriptions = session.receive(Descriptions).pipe(
-		Stream.scan(() => fresh, describe),
+		Stream.scan(() => start, describe),
 		Stream.debounce(settled),
 	)
 	const save = (known: Known) =>

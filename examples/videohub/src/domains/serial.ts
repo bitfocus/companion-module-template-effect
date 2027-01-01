@@ -5,14 +5,14 @@ import { commands } from '../hub/commands.ts'
 import type { SerialId } from '../config.ts'
 import { ignoreLock, labelField, labelOf, lockFields, parseLockState, portField } from '../fields.ts'
 import { Hub, isLocked } from '../hub/state.ts'
-import { livePorts } from '../ports.ts'
+import { HubPorts } from '../ports.ts'
 import { lockText } from './locks.ts'
 
 const labelKey = (id: SerialId) => `serial_${id}`
 
 // Serial ports have labels, routes and locks of their own. Only some hubs have them.
 export const serial = Effect.gen(function* () {
-	const { serials } = yield* livePorts
+	const { serials } = yield* HubPorts
 	const { serial } = yield* Hub
 	const { routeSerial, lockSerial, renameSerial } = yield* commands
 

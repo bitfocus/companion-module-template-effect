@@ -1,5 +1,6 @@
 import type { Socket } from 'node:net'
 import type { TestContext } from 'node:test'
+import { setTimeout as wait } from 'node:timers/promises'
 import { tcpServer } from '../../../test/harness.ts'
 
 // Behaves like a small Videohub, with one empty input slot, a monitoring output and two serial ports. It
@@ -21,7 +22,7 @@ export async function fakeHub(t: TestContext) {
 		'SERIAL PORT STATUS': ['RS422', 'RS422'],
 	}
 	const received: string[] = []
-	const mood = { confused: false }
+	const mood = { confused: false, slow: false }
 	const clients = new Set<Socket>()
 	const write = (title: string, rows: readonly (readonly [number, string | number])[]) =>
 		`${title}:\n${rows.map(([index, value]) => `${index} ${value}\n`).join('')}\n`
@@ -38,20 +39,23 @@ export async function fakeHub(t: TestContext) {
 	const { port, close } = await tcpServer(t, (socket) => {
 		clients.add(socket)
 		socket.on('close', () => clients.delete(socket))
-		socket.write(
+		const introduction =
 			'PROTOCOL PREAMBLE:\nVersion: 2.8\n\n' +
-				'VIDEOHUB DEVICE:\nDevice present: true\nModel name: Fake Videohub\nVideo inputs: 4\nVideo outputs: 2\n' +
-				'Video monitoring outputs: 1\nSerial ports: 2\n\n' +
-				Object.entries(tables)
-					.map(([title, values]) =>
-						write(
-							title,
-							values.map((value, index) => [index, value]),
-						),
-					)
-					.join('') +
-				'SERIAL PORT DIRECTIONS:\n0 auto\n1 auto\n\nEND PRELUDE:\n\n',
-		)
+			'VIDEOHUB DEVICE:\nDevice present: true\nModel name: Fake Videohub\nVideo inputs: 4\nVideo outputs: 2\n' +
+			'Video monitoring outputs: 1\nSerial ports: 2\n\n'
+		const report =
+			Object.entries(tables)
+				.map(([title, values]) =>
+					write(
+						title,
+						values.map((value, index) => [index, value]),
+					),
+				)
+				.join('') + 'SERIAL PORT DIRECTIONS:\n0 auto\n1 auto\n\nEND PRELUDE:\n\n'
+		socket.write(mood.slow ? introduction : introduction + report)
+		if (mood.slow) {
+			void wait(100).then(() => socket.write(report))
+		}
 		let pending = ''
 		socket.on('data', (data) => {
 			const blocks = (pending + data.toString()).split('\n\n')

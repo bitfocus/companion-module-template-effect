@@ -3,7 +3,7 @@ import { Action, Domain, Variable, Variables } from '../../../../src/module-api/
 import { commands } from '../hub/commands.ts'
 import type { InputId, OutputId } from '../config.ts'
 import { labelField, portField } from '../fields.ts'
-import { livePorts } from '../ports.ts'
+import { HubPorts } from '../ports.ts'
 
 const inputKey = (id: InputId) => `input_${id}`
 const outputKey = (id: OutputId) => `output_${id}`
@@ -16,7 +16,7 @@ export const labelText = {
 
 // Shows the labels of the hub, and changes them.
 export const labels = Effect.gen(function* () {
-	const ports = yield* livePorts
+	const ports = yield* HubPorts
 	const { renameInput, renameOutput } = yield* commands
 
 	const RenameDestination = Action.make('rename_destination', {

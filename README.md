@@ -70,10 +70,10 @@ export default Module.make({
 })
 ```
 
-When domains share a service, add its layer. A test can then replace it with a substitute. [The Videohub example](examples/videohub/src/main.ts) does this for the state of the hub:
+When domains share a service, add its layer. A test can then replace it with a substitute. [The Videohub example](examples/videohub/src/main.ts) does this for the state and the ports of the hub:
 
 ```ts
-layer: Hub.layer,
+layer: Layer.mergeAll(Hub.layer, HubPorts.layer),
 domains: [selection, routing, locks, labels, files, serial, Videohub.whileConnected([sync])],
 ```
 
@@ -289,7 +289,7 @@ variables: Stream.map(inputs, (inputs) =>
 )
 ```
 
-One list can have both. Companion hears about the names only when the list changes, and otherwise only about the values that changed. With a stream, a change to one value leaves the other variables alone. It works like `when` in a feedback: it starts again after a failure, and the variable is empty until then. [The routes of the Videohub](examples/videohub/src/domains/routing.ts) are an example.
+One list can have both. Companion hears about the names only when the list changes, and otherwise only about the values that changed. With a stream, a change to one value leaves the other variables alone. A new list starts its streams again, so leave out of the list what only a value needs, such as the label of a routed input. It works like `when` in a feedback: it starts again after a failure, and the variable is empty until then. [The routes of the Videohub](examples/videohub/src/domains/routing.ts) are an example.
 
 **With thousands of variables,** prefer `update` and `read`. Their cost does not depend on how many there are. Adding, removing or renaming variables sends the whole list again, so do that only when the device itself changes.
 

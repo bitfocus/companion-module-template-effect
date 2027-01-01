@@ -2,7 +2,7 @@ import { Effect, Schema } from 'effect'
 import { Action, Domain, Field } from '../../../../src/module-api/index.ts'
 import { commands } from '../hub/commands.ts'
 import { Hub } from '../hub/state.ts'
-import { livePorts } from '../ports.ts'
+import { HubPorts } from '../ports.ts'
 import { readRoutes, writeRoutes } from '../route-file.ts'
 
 const pathField = (label: string) =>
@@ -10,7 +10,7 @@ const pathField = (label: string) =>
 
 // Saves all routes in a file on the computer that runs Companion, and brings them back.
 export const files = Effect.gen(function* () {
-	const ports = yield* livePorts
+	const ports = yield* HubPorts
 	const { video } = yield* Hub
 	const { routeAll } = yield* commands
 	const Load = Action.make('load_route_from_file', {

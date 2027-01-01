@@ -5,7 +5,7 @@ import { commands } from '../hub/commands.ts'
 import type { InputId, OutputId } from '../config.ts'
 import { ignoreLock, labelOf, portField } from '../fields.ts'
 import { Hub } from '../hub/state.ts'
-import { type Port, livePorts } from '../ports.ts'
+import { type Port, HubPorts } from '../ports.ts'
 import { Problem } from '../problem.ts'
 import { labelText } from './labels.ts'
 
@@ -13,7 +13,7 @@ const presetPorts = 40
 
 // Routes one named source to one named destination.
 export const routing = Effect.gen(function* () {
-	const ports = yield* livePorts
+	const ports = yield* HubPorts
 	const { video } = yield* Hub
 	const { route, routePrevious } = yield* commands
 	const destination = portField('Destination', ports.outputs)
@@ -73,13 +73,13 @@ export const routing = Effect.gen(function* () {
 	}
 
 	return Domain.make('Routing', {
-		variables: Stream.map(ports.changes, ({ inputs, outputs }) =>
-			outputs.flatMap(({ id }) => {
+		variables: Stream.map(ports.outputIds, (ids) =>
+			ids.flatMap((id) => {
 				const source = video.routes.follow(id).pipe(Stream.map(Option.getOrUndefined))
 				return [
 					Variable.make(`output_${id}_input`, {
 						name: `Label of input routed to output ${id}`,
-						value: source.pipe(Stream.map((source) => labelOf(inputs, source))),
+						value: Stream.zipLatestWith(ports.inputs, source, labelOf),
 					}),
 					Variable.make(`output_${id}_input_id`, {
 						name: `Id of input routed to output ${id}`,

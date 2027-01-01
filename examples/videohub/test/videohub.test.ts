@@ -406,6 +406,18 @@ await test('labels reach the buttons and the choices, and are remembered while t
 	assert.ok(later.logs.some((line) => line.includes('The device is disconnected')))
 })
 
+await test('labels stay while a hub takes its time to report them', async (t) => {
+	const { hub, saved, config } = await connect(t)
+	const stored = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(saved.at(-1))
+	hub.mood.slow = true
+	const later = startModule(t, { Instance: ModuleInstance })
+	await later.instance.init({ ...config, ...stored }, false)
+	await until(() => later.values.output_1_input === 'Camera 1')
+	await wait(50)
+	// Nothing has changed, so nothing is saved, and least of all ports without their names.
+	assert.deepEqual(later.saved, [])
+})
+
 await test('buttons can be prepared before there is a hub', async (t) => {
 	const { instance, values, choices, options } = startModule(t, { Instance: ModuleInstance })
 	await instance.init({ host: '', outputCount: 2, monitoringCount: 1 }, true)

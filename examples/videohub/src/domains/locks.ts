@@ -4,7 +4,7 @@ import { Color } from '../colors.ts'
 import { commands } from '../hub/commands.ts'
 import { lockFields, parseLockState, portField } from '../fields.ts'
 import { Hub, type Lock, isLocked } from '../hub/state.ts'
-import { livePorts } from '../ports.ts'
+import { HubPorts } from '../ports.ts'
 import { labelText } from './labels.ts'
 
 const lockNames = { unlocked: 'Unlocked', ours: 'Owned', others: 'Locked' }
@@ -12,7 +12,7 @@ export const lockText = Option.match({ onNone: () => '?', onSome: (lock: Lock) =
 
 // A locked destination keeps its source until it is unlocked.
 export const locks = Effect.gen(function* () {
-	const ports = yield* livePorts
+	const ports = yield* HubPorts
 	const { video } = yield* Hub
 	const { lock } = yield* commands
 	const output = portField('Destination', ports.outputs)
@@ -31,8 +31,8 @@ export const locks = Effect.gen(function* () {
 	})
 
 	return Domain.make('Locks', {
-		variables: Stream.map(ports.outputs, (outputs) =>
-			outputs.map(({ id }) =>
+		variables: Stream.map(ports.outputIds, (ids) =>
+			ids.map((id) =>
 				Variable.make(`output_${id}_lock_state`, {
 					name: `Lock state of output ${id}`,
 					value: video.locks.follow(id).pipe(Stream.map(lockText)),

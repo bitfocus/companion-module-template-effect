@@ -1,4 +1,4 @@
-import { Effect, Option, Stream } from 'effect'
+import { Context, Effect, Layer, Option, Stream, SubscriptionRef } from 'effect'
 import { type BaseConfig, ConfigValues, InputId, type KnownPort, OutputId, SerialId, knownHub } from './config.ts'
 
 export interface Port<Id> {
@@ -38,17 +38,43 @@ function knownPorts(config: BaseConfig): Ports {
 
 const noPorts: Ports = { inputs: [], outputs: [], serials: [] }
 
-/** The ports of the hub. It decides how many there are and what they are called, so most controls follow them. */
-export const livePorts = Effect.gen(function* () {
-	const { get, changes } = yield* ConfigValues.select(knownPorts)
-	return {
-		now: Effect.map(
-			get,
-			Option.getOrElse(() => noPorts),
-		),
-		changes,
-		inputs: Stream.map(changes, ({ inputs }) => inputs),
-		outputs: Stream.map(changes, ({ outputs }) => outputs),
-		serials: Stream.map(changes, ({ serials }) => serials),
+const idsOf = <Id>(ports: readonly Port<Id>[]) => ports.map(({ id }) => id)
+
+/**
+ * The ports of the hub. It decides how many there are and what they are called, so most controls follow them.
+ * Worked out once for everybody, because a large hub has hundreds.
+ */
+export class HubPorts extends Context.Service<
+	HubPorts,
+	{
+		readonly now: Effect.Effect<Ports>
+		readonly changes: Stream.Stream<Ports>
+		readonly inputs: Stream.Stream<Ports['inputs']>
+		readonly outputs: Stream.Stream<Ports['outputs']>
+		readonly serials: Stream.Stream<Ports['serials']>
+		// Does not change when somebody renames an output.
+		readonly outputIds: Stream.Stream<readonly OutputId[]>
 	}
-})
+>()('videohub/HubPorts') {
+	static readonly layer = Layer.effect(
+		this,
+		Effect.gen(function* () {
+			const known = yield* ConfigValues.select(knownPorts)
+			const ref = yield* SubscriptionRef.make(noPorts)
+			yield* known.changes.pipe(
+				Stream.runForEach((ports) => SubscriptionRef.set(ref, ports)),
+				Effect.forkScoped({ startImmediately: true }),
+			)
+			const changes = SubscriptionRef.changes(ref)
+			const outputs = Stream.map(changes, ({ outputs }) => outputs)
+			return {
+				now: SubscriptionRef.get(ref),
+				changes,
+				inputs: Stream.map(changes, ({ inputs }) => inputs),
+				outputs,
+				serials: Stream.map(changes, ({ serials }) => serials),
+				outputIds: outputs.pipe(Stream.map(idsOf), Stream.changes),
+			}
+		}),
+	)
+}
